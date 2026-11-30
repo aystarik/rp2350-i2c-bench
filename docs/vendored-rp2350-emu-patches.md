@@ -1,7 +1,7 @@
 # `rp2350-emu` fork
 
 The bench depends on a **fork** of [0x4D44/picoem](https://github.com/0x4D44/picoem)
-carrying 15 commits — one per logical change — consumed as a pinned git
+carrying 27 commits — one per logical change — consumed as a pinned git
 dependency:
 
 ```toml
@@ -63,7 +63,7 @@ The script checks the patched **tree** hash, not the commit sha, because a rebui
 commit cannot reproduce the original sha (committer identity and timestamps are
 part of the object). A matching tree means the same content.
 
-The bundle and the 15 commits describe the same change; the commits are the
+The bundle and the 27 commits describe the same change; the commits are the
 authoritative form, the bundle is the portable one.
 
 ## Working with the fork
