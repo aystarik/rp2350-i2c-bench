@@ -86,9 +86,14 @@ Both paths share every model below the pin layer.
 * [docs/pico-example-i2c.md](docs/pico-example-i2c.md) — running pico-examples'
   `pio/i2c` unmodified: the three blockers, and what would fix each.
 * [docs/synthetic-bootrom.md](docs/synthetic-bootrom.md) — booting real pico-sdk
-  firmware with a synthetic bootrom: works through `_entry_point`, stalls on
-  BOOTRAM addressing and a spinlock pointer. Includes the six Thumb encoding bugs
-  found on the way.
+  firmware with a synthetic bootrom: works, no fault, reaches PIO setup. Includes
+  the six Thumb encoding bugs found on the way.
+* [docs/vendored-rp2350-emu-patches.md](docs/vendored-rp2350-emu-patches.md) — the
+  two upstream emulator defects patched to get there (BOOTRAM at the wrong
+  address; ARMv8-M acquire/release exclusives undecoded), with re-vendoring steps.
+* [docs/bramble-vs-rp2350-emu.md](docs/bramble-vs-rp2350-emu.md) — measured
+  comparison of the two bases: where each stalls on real firmware, and why
+  Bramble's unimplemented side-set makes it the more expensive path.
 * [docs/bramble-assessment.md](docs/bramble-assessment.md) — whether Bramble
   (C, boots real UF2 firmware) could replace `rp2350-emu` as the base: it boots
   firmware but its PIO has no sideset, so it cannot drive I²C.
@@ -116,7 +121,7 @@ delay loop.
 
 ## Status and limitations
 
-* 119 unit tests + 49 integration + 2 doc tests pass; clippy clean.
+* 121 unit tests + 54 integration + 2 doc tests pass; clippy clean.
 * **OOB buses use a PIO stand-in**, not I2C0/I2C1 (see above). The expander and
   bank semantics are faithful; the peripheral path is not.
 * **No RC rise-time / electrical timing.** Protocol timing is exact in simulated
@@ -135,11 +140,13 @@ delay loop.
   Stretching mid-read is not modelled.
 * **Nothing models CDB firmware download**, so the spec's 64-port parallel upgrade
   flow cannot be exercised here yet.
-* **Firmware-in-the-loop is blocked upstream.** `rp2350-emu` 0.2.6 does not boot
-  pico-sdk firmware: the mask ROM stalls deriving its RCP nonce against the
-  SHA-256 peripheral (`CSR.WDATA_READY` never asserts), faults NMI, and parks in
-  its own handler. Verified by running the project's own firmware and its ignored
-  `test_flash_boot_blinky`. See [docs/pico-example-i2c.md](docs/pico-example-i2c.md).
+* **Real firmware scans the bus and finds its devices.** A synthetic bootrom plus
+  nine vendored emulator patches boot pico-examples' PIO I²C master, which runs a
+  full 128-address scan on bench bus 0 and discovers the QSFP-DD transceiver at
+  `0x50` behind an open mux channel (`acked_addresses: [0x50, 0x70]`). See
+  [docs/synthetic-bootrom.md](docs/synthetic-bootrom.md). The mask ROM itself
+  remains unusable: it stalls on a TRNG-derived nonce against the SHA-256
+  peripheral (see [docs/pico-example-i2c.md](docs/pico-example-i2c.md)).
 
 ## Workspace layout
 

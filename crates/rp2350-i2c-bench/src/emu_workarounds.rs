@@ -131,20 +131,24 @@ pub fn needs_servicing(addr: u32) -> bool {
     BootRamWorkaround::covers(addr)
 }
 
-/// Returns the emulator's BOOTRAM window, for the assertion in the tests that
-/// documents the upstream defect.
-pub fn emulator_bootram_window() -> (u32, u32) {
-    // Mirrors `Bus::is_boot_ram` in rp2350-emu 0.2.6.
+/// The BOOTRAM window upstream 0.2.6 used, kept for documentation.
+///
+/// It is a CoreSight-looking aperture that never matches an RP2350 BOOTRAM
+/// access; the real one is `0x400E_0000`.
+pub fn upstream_bootram_window() -> (u32, u32) {
     (0xEFFF_F000, 0xF000_0000)
 }
 
 /// Whether the emulator's BOOTRAM window overlaps the real one.
 ///
-/// If this ever returns true, the upstream defect has been fixed and
-/// [`BootRamWorkaround`] can be deleted.
+/// The vendored `rp2350-emu` answers this by construction: it maps
+/// `0x400E_0000..0x400E_1000` (see `third_party/vendor/PATCHES.md`). This helper
+/// exists so the test suite can assert the patch is actually in effect rather
+/// than silently falling back to the host-side shadow.
 pub fn emulator_handles_bootram() -> bool {
-    let (lo, hi) = emulator_bootram_window();
-    lo < BOOTRAM_BASE + BOOTRAM_SIZE && hi > BOOTRAM_BASE
+    let mut emu = rp2350_emu::Emulator::new(rp2350_emu::Config::default());
+    emu.mmio_write32(BOOTRAM_BASE + 0x20, 0x5A5A_A5A5);
+    emu.mmio_read32(BOOTRAM_BASE + 0x20) == 0x5A5A_A5A5
 }
 
 /// Convenience: seed BOOTRAM so pico-sdk startup gets past the locking poll.
@@ -165,13 +169,18 @@ mod tests {
     }
 
     #[test]
-    fn the_emulator_does_not_handle_real_bootram() {
-        // This is the defect: the emulator gates BOOTRAM on a CoreSight-looking
-        // window that does not include 0x400E_0000.
+    fn the_vendored_emulator_handles_real_bootram() {
         assert!(
-            !emulator_handles_bootram(),
-            "rp2350-emu now handles real BOOTRAM: delete BootRamWorkaround"
+            emulator_handles_bootram(),
+            "the vendored rp2350-emu must map 0x400E_0000 -- see third_party/vendor/PATCHES.md"
         );
+    }
+
+    #[test]
+    fn upstream_window_did_not_cover_bootram() {
+        // Documents why the patch was needed.
+        let (lo, hi) = upstream_bootram_window();
+        assert!(!(lo < BOOTRAM_BASE + BOOTRAM_SIZE && hi > BOOTRAM_BASE));
     }
 
     #[test]

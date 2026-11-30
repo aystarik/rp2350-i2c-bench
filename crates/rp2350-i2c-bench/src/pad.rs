@@ -35,6 +35,9 @@
 //! unmasked pins read 0. A released I2C line must read *high*, so
 //! [`ChipPadView::install_idle_pullups`] must be called at setup.
 
+/// Debug probe (temporary): records the last chip_drive Low decision.
+pub static DBG_LAST: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 use std::sync::atomic::Ordering;
 
 use rp2350_emu::{Bus, Emulator};
@@ -106,7 +109,27 @@ pub fn chip_drive(bus: &Bus, pin: Pin) -> Drive {
             return Drive::Low;
         }
     }
-    for pio in &bus.pio {
+    for (block, pio) in bus.pio.iter().enumerate() {
+        // A block with every SM disabled drives nothing. This check has to come
+        // before the OVER fields: `pad_oe` is 0 there, and under OEOVER=invert a
+        // 0 would otherwise invert into "driving low", making a disabled block
+        // claim every pin on the bus.
+        if !pio.any_sm_enabled() {
+            continue;
+        }
+        // The pin must actually be routed to *this* block. Without this check a
+        // block with one enabled SM claims every pin on the bus whose `pad_oe`
+        // happens to be 0 -- and under OEOVER=invert that reads as "driving low".
+        // That is why reads truncated once a fifth state machine was enabled: the
+        // second block came alive and started reporting drives on pins it does not
+        // own.
+        //
+        // FUNCSEL values: PIO0 = 6, PIO1 = 7, PIO2 = 8 (pico-sdk `gpio.h`,
+        // `GPIO_FUNC_PIO0 + PIO_NUM(pio)`).
+        let funcsel = bus.io_bank0.ctrl_word(pin as usize) & 0x1F;
+        if funcsel != 6 + block as u32 {
+            continue;
+        }
         let base = pio.gpio_base();
         let local = match base {
             0 if pin < 32 => pin,
@@ -114,7 +137,29 @@ pub fn chip_drive(bus: &Bus, pin: Pin) -> Drive {
             _ => continue,
         };
         let bit = 1u32 << local;
-        if pio.pad_oe & bit != 0 && pio.pad_out & bit == 0 {
+        // What the pad does depends on GPIOn_CTRL, not on the raw PIO signals.
+        //
+        // `i2c_program_init` sets OEOVER=invert on SDA and SCL, turning PIO's
+        // push-pull drive into open-drain: raw OE=1 *releases* the line and
+        // OE=0 pulls it low. Ignoring the override reports the exact opposite of
+        // what the pin does, and that wrong value then feeds the bus model.
+        //
+        // Field positions from pico-sdk `io_bank0.h`: OUTOVER bits 13:12,
+        // OEOVER bits 15:14. Values 0=direct, 1=invert, 2=set, 3=clear.
+        let ctrl = bus.io_bank0.ctrl_word(pin as usize);
+        let over = |field: u32, direct: bool| -> bool {
+            match field & 3 {
+                0 => direct,
+                1 => !direct,
+                2 => true,
+                _ => false,
+            }
+        };
+        let raw_oe = pio.pad_oe & bit != 0;
+        let raw_out = pio.pad_out & bit != 0;
+        let oe = over((ctrl >> 14) & 3, raw_oe);
+        let level = over((ctrl >> 12) & 3, raw_out);
+        if oe && !level {
             return Drive::Low;
         }
     }
@@ -245,10 +290,39 @@ mod tests {
     #[test]
     fn pio_low_drive_is_visible() {
         let mut e = emu();
-        e.bus.pio[0].pad_oe = 0b01;
+        // A block with every SM disabled drives nothing, so enable SM0 first.
+        e.bus.pio[0].set_sm_enabled(0, true);
+        // The pin must be routed to PIO0 (FUNCSEL = 6) for the block to drive it;
+        // a block cannot drive a pin owned by the SIO or by another block.
+        // GPIO0 CTRL is at 0x4002_8000 + 0*8 + 4.
+        e.bus.write32(0x4002_8004, 6 | (1 << 14), 0); // FUNCSEL=PIO0, OEOVER=invert
+        // With OEOVER=invert a *low* raw pad_oe drives the pin, so the machine
+        // asserts OE=0 to pull SDA low and OE=1 to release it.
+        e.bus.pio[0].pad_oe = 0b00;
         e.bus.pio[0].pad_out = 0b00;
         assert_eq!(chip_drive(&e.bus, 0), Drive::Low);
         assert_eq!(chip_drive(&e.bus, 1), Drive::Release);
+        // A block must not claim a pin routed elsewhere.
+        e.bus.write32(0x4002_8004, 7 | (1 << 14), 0); // FUNCSEL=PIO1
+        assert_eq!(chip_drive(&e.bus, 0), Drive::Release);
+    }
+
+    #[test]
+    fn disabled_pio_block_drives_nothing() {
+        // Regression: `pad_oe` is zero in a disabled block, and under
+        // OEOVER=invert a zero would invert into "driving low" — which would
+        // make an idle block claim every pin on the bus.
+        let mut e = emu();
+        e.bus.pio[0].pad_oe = 0;
+        e.bus.pio[0].pad_out = 0;
+        // OEOVER = invert on GPIO0.
+        e.bus.io_bank0 = Default::default();
+        e.mmio_write32(0x4002_8000 + 4, 1 << 14);
+        assert_eq!(
+            chip_drive(&e.bus, 0),
+            Drive::Release,
+            "a disabled PIO block must not drive, whatever the OVER fields say"
+        );
     }
 
     #[test]

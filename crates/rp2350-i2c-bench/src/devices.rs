@@ -59,6 +59,17 @@ impl Pca9548 {
         self.control
     }
 
+    /// Set the control register without a bus transaction.
+    ///
+    /// For tests where the *firmware* is the bus master: driving the mux through
+    /// `transport::mux_select` would run the emulator to clock the write, which
+    /// fast-forwards the firmware under test. This writes the model directly.
+    pub fn set_control_direct(&mut self, value: u8) {
+        self.control = value;
+        self.last_written = value;
+        self.write_count += 1;
+    }
+
     /// Whether channel `n` is connected.
     pub fn channel_enabled(&self, n: u8) -> bool {
         n < 8 && self.control & (1 << n) != 0
@@ -732,6 +743,8 @@ pub struct Pca9698 {
     pub last_write: Option<(u8, u8)>,
     /// True until the address-phase pointer byte has been consumed.
     expect_pointer: bool,
+    /// Input pins as of the last host read, for open-drain `INT` generation.
+    int_latched: [u8; 5],
 }
 
 impl Pca9698 {
@@ -758,6 +771,9 @@ impl Pca9698 {
             inputs: [0xFF; 5],
             last_write: None,
             expect_pointer: true,
+            // Start latched to the idle levels so an empty chassis does not
+            // assert INT at power-on.
+            int_latched: [0xFF; 5],
         }
     }
 
@@ -778,6 +794,85 @@ impl Pca9698 {
     /// Read back a port's output register.
     pub fn outputs(&self, port: usize) -> u8 {
         self.outputs[port]
+    }
+
+    /// Drive one cage's `ModPrsL` line — **low-level primitive**.
+    ///
+    /// This changes only the expander's view. A real module changes two things at
+    /// once: this pin *and* whether the management interface at 0x50 answers.
+    /// Use [`crate::board::Board::set_cage_inserted`] to model an actual
+    /// insertion; calling this alone leaves the two views inconsistent.
+    ///
+    /// `inserted = true` means the module is physically present, which grounds
+    /// the pin (active LOW). The spec requires an external 4.7-10 kOhm pull-up, so
+    /// an empty cage reads high.
+    ///
+    /// Each expander owns exactly one 8-port group, so `cage` is a local index
+    /// 0..7 and every cage lives on **bank 0** (`ModPrsL`).
+    ///
+    /// Spec rev 1.3 §4: signals are grouped by type across one 8-bit bank so a
+    /// single-byte read maps to a host bitmap with no bit shuffling. Bank 1 is
+    /// `IntL`, banks 2-4 are outputs (`ResetL`, `LPMode`, `ModSelL`), so only bank
+    /// 0 carries presence.
+    ///
+    /// The previous mapping used `(cage % 32) / 8`, which spread cages 0..31 over
+    /// banks 0-3 — putting cages 8..15 on `IntL` and cages 16..31 on output banks,
+    /// where `pin_levels` masks them away and they read as never present.
+    pub fn set_cage_present(&mut self, cage: usize, inserted: bool) {
+        let port = OobBank::MOD_PRS_L;
+        let bit = 1u8 << (cage % 8);
+        if inserted {
+            // Active LOW: ground the pin.
+            self.inputs[port] &= !bit;
+        } else {
+            self.inputs[port] |= bit;
+        }
+    }
+
+    /// Drive one cage's `IntL` line (module-generated interrupt, active LOW).
+    pub fn set_cage_interrupt(&mut self, cage: usize, asserting: bool) {
+        // `IntL` is bank 1 and, like `ModPrsL`, carries one eight-cage group.
+        let port = OobBank::INT_L;
+        let bit = 1u8 << (cage % 8);
+        if asserting {
+            self.inputs[port] &= !bit;
+        } else {
+            self.inputs[port] |= bit;
+        }
+    }
+
+    /// Whether the expander's open-drain `INT` output is asserted.
+    ///
+    /// The PCA9698 pulls `INT` low when any pin configured as an input differs
+    /// from the value latched at the last read — that is what makes insertions
+    /// edge-triggered rather than level-polled. `int_latched` records the pin
+    /// levels as of the last time the host read the input registers.
+    pub fn int_asserted(&self) -> bool {
+        for port in 0..5 {
+            let cfg = self.config[port];
+            if cfg == 0 {
+                continue; // all outputs, cannot interrupt
+            }
+            let now = self.inputs[port] & cfg;
+            let was = self.int_latched[port] & cfg;
+            if now != was {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Snapshot the input pins as "seen", clearing the interrupt condition.
+    ///
+    /// Called when firmware reads an input register, matching how the part
+    /// clears `INT` on a read of the port that caused it.
+    pub fn latch_inputs(&mut self) {
+        self.int_latched = self.inputs;
+    }
+
+    /// Snapshot every port that belongs to one logical bank (5 ports per bank).
+    fn latch_bank(&mut self, bank: usize) {
+        self.int_latched[bank] = self.inputs[bank];
     }
 
     /// Read `port` as a pin-level view: inputs where configured as input,
@@ -906,7 +1001,19 @@ impl I2cTarget for Pca9698 {
     }
 
     fn on_read_byte(&mut self) -> u8 {
-        let v = self.register_read(self.ptr);
+        // Reading an input register clears the part's open-drain INT: it compares
+        // the pins against what it last reported. Snapshot after the read so the
+        // *next* change re-asserts.
+        let reg = self.ptr;
+        let v = self.register_read(reg);
+        if reg == 0x00 || reg == 0x01 {
+            let bank = if reg == 0x00 {
+                OobBank::MOD_PRS_L
+            } else {
+                OobBank::INT_L
+            };
+            self.latch_bank(bank);
+        }
         self.ptr = self.ptr.wrapping_add(1);
         v
     }

@@ -89,6 +89,9 @@ const CODE_BASE: usize = 0x1000;
 const TABLE_BASE: usize = 0x2000;
 /// Boot entry point inside XIP. The shim's reset vector branches here.
 const XIP_BOOT_ENTRY: u32 = 0x1000_0000;
+/// Single-cycle IO block: CPUID at +0x000, FIFO_ST at +0x050, FIFO_WR at
+/// +0x054, FIFO_RD at +0x058.
+const SIO_BASE: u32 = 0xD000_0000;
 
 /// Register numbers used by the emitted code.
 ///
@@ -96,6 +99,7 @@ const XIP_BOOT_ENTRY: u32 = 0x1000_0000;
 /// just invites drift between the assembler and hand-encoded instructions.
 mod reg {
     pub const R0: u16 = 0;
+    pub const R1: u16 = 1;
     pub const R3: u16 = 3;
 }
 
@@ -180,33 +184,43 @@ impl RomFunction {
                 0x2000, // movs r0, #0
                 0x4770, // bx lr
             ],
-            // memset4(dest, data, count): r0=dest, r1=data(word), r2=count of
-            // words. Word-granular fill.
+            // memset4(dest, data, count): r0=dest, r1=fill word, r2=word count.
+            // Encodings verified against arm-none-eabi-as.
             RomFunction::Memset4 => vec![
-                0x2a00, // cmp r2, #0
-                0xd003, // beq +6 (to bx lr)
-                0x6001, // str r1, [r0, #0]
+                0x2a00, // cmp  r2, #0
+                0xd003, // beq  done (+6)
+                0x6001, // str  r1, [r0, #0]
                 0x3004, // adds r0, #4
                 0x3a01, // subs r2, #1
-                0xd1fa, // bne -12 (loop)
-                0x4770, // bx lr
+                0xd1fb, // bne  loop (-10)
+                0x4770, // bx   lr
             ],
-            // memcpy44(dest, src, count): r2 = count of 4-byte words.
+            // memcpy44(dest, src, count): r0=dest, r1=src, r2=word count.
+            // The load must come from r1 (src), not r0 (dest) — getting that
+            // backwards produces a silent no-op copy, which corrupts startup data.
             RomFunction::Memcpy44 => vec![
-                0x2a00, // cmp r2, #0
-                0xd004, // beq +8
-                0x6803, // ldr r3, [r0, #0]   (r0=src first)
-                0x6003, // str r3, [r0, #0]
+                0x2a00, // cmp  r2, #0
+                0xd005, // beq  done (+10)
+                0x680b, // ldr  r3, [r1, #0]     <-- src
+                0x6003, // str  r3, [r0, #0]     <-- dest
                 0x3004, // adds r0, #4
                 0x3104, // adds r1, #4
                 0x3a01, // subs r2, #1
-                0xd1f9, // bne -14
-                0x4770, // bx lr
+                0xd1f9, // bne  loop (-14)
+                0x4770, // bx   lr
             ],
-            // secure_call(fn, ...): the first argument is the target. Tail-call it.
-            // bx r0 is a faithful enough model and keeps r1..r3 intact.
+            // secure_call(fn, ...): invoked with the target in r0 and the
+            // SG (secure-gateway) address in r1. Real silicon tail-branches to
+            // the SG, which re-enters at `fn`.
+            //
+            // Modelling it as `bx r0` is wrong here: it jumps into arbitrary code
+            // with the *caller's* LR, so the eventual `bx lr` returns to the
+            // caller's caller and unwinds the stack. Returning directly keeps the
+            // stack sane while still letting firmware proceed. A test that needs
+            // real SG semantics must not use this shim.
             RomFunction::SecureCall => vec![
-                0x4700, // bx r0
+                0x2000, // movs r0, #0
+                0x4770, // bx   lr
             ],
             // A USB boot cannot be emulated meaningfully. Spin so a test observes
             // "firmware requested reboot" instead of a wild branch.
@@ -307,6 +321,14 @@ impl RomBuilder {
         // faults loudly instead of scribbling over memory.
         self.put_u32(0, 0xf000_0000);
         // Reset: branch into this shim, which then jumps to XIP.
+        //
+        // Both cores reset through the same vector on RP2350, and the real mask
+        // ROM distinguishes them by reading SIO CPUID: core 0 boots the
+        // application, core 1 enters a wait loop that blocks on the SIO FIFO for
+        // the `0, 0, 1, vector, sp, entry` sequence `multicore_launch_core1`
+        // sends, then jumps into its entry point. That loop is what makes
+        // `multicore_launch_core1` work at all, so it is emitted here rather than
+        // faked in the emulator.
         let reset_stub = self.emit_reset_stub();
         self.put_u32(4, reset_stub);
         self.put_u32(8, reset_stub); // NMI
@@ -340,28 +362,211 @@ impl RomBuilder {
     fn emit_reset_stub(&mut self) -> u32 {
         self.code_cursor = (self.code_cursor + 3) & !3;
         let entry = self.code_cursor;
-        let mut at = entry;
-        let mut emit = |hw: u16, this: &mut Self| {
-            this.put_u16(at, hw);
-            at += 2;
-        };
-        // movw r0, #0x0000 ; movt r0, #0x1000  -> r0 = 0x10000000
+        // Emitted sequentially into a local buffer, then written once, so no
+        // closure has to borrow `self`.
+        let mut w: Vec<u16> = Vec::new();
+
+        // --- CPUID dispatch -------------------------------------------------
+        // Both cores enter here. Core 0 boots the application; core 1 enters the
+        // bootrom wait loop below. Branch offsets are computed once the whole
+        // prologue is known, so build the tail first and patch afterwards.
+        //
+        //   movw r3, #0xD000
+        //   movt r3, #0xD000      ; r3 = SIO_BASE   (movw/movt are 2 words each)
+        //   ldr  r3, [r3, #0]     ; r3 = CPUID
+        //   cmp  r3, #0
+        //   bne  core1_wait       ; patched below
+        let core1_branch_index;
+        {
+            let (h0, h1) = movw(reg::R3, (SIO_BASE & 0xFFFF) as u16);
+            w.extend_from_slice(&[h0, h1]);
+            let (h0, h1) = movt(reg::R3, (SIO_BASE >> 16) as u16);
+            w.extend_from_slice(&[h0, h1]);
+            w.push(0x681B);              // ldr r3, [r3, #0]  (CPUID)
+            w.push(0x2B00);              // cmp r3, #0
+            core1_branch_index = w.len();
+            w.push(0xD000);              // bne  <core1 wait>  (patched)
+        }
+
+        // --- core 0 path ----------------------------------------------------
+        // r0 = XIP_BOOT_ENTRY, the application's vector table.
         let (h0, h1) = movw(reg::R0, (XIP_BOOT_ENTRY & 0xFFFF) as u16);
-        emit(h0, self);
-        emit(h1, self);
+        w.extend_from_slice(&[h0, h1]);
         let (h0, h1) = movt(reg::R0, (XIP_BOOT_ENTRY >> 16) as u16);
-        emit(h0, self);
-        emit(h1, self);
-        // ldr r1, [r0, #0]   ; initial SP
-        emit(0x6801, self);
-        // mov sp, r1
-        emit(0x468d, self);
-        // ldr r1, [r0, #4]   ; reset handler
-        emit(0x6841, self);
-        // bx r1
-        emit(0x4708, self);
-        self.code_cursor = at;
+        w.extend_from_slice(&[h0, h1]);
+        // ldr r1, [r0, #0] ; mov sp, r1  -- adopt the application's stack.
+        w.push(0x6801);
+        w.push(0x468d);
+        // Service BOOTRAM before branching, or pico-sdk startup spins.
+        w.extend_from_slice(&self.bootram_init_words());
+        // ldr r1, [r0, #4] ; bx r1  -- enter the application's reset handler.
+        w.push(0x6841);
+        w.push(0x4708);
+
+        // --- core 1 wait loop -----------------------------------------------
+        // Mirrors the real mask ROM: block on SIO.FIFO_RD until the launch
+        // sequence arrives, verifying `0, 0, 1` in order, then take the vector
+        // table, stack pointer and entry point from the next three words.
+        //
+        //   core1_wait:
+        //     bl   fifo_pop_blocking   ; r0 = next word
+        //     cmp  r0, #0
+        //     bne  core1_wait          ; resync on anything unexpected
+        //     bl   fifo_pop_blocking
+        //     cmp  r0, #0
+        //     bne  core1_wait
+        //     bl   fifo_pop_blocking
+        //     cmp  r0, #1
+        //     bne  core1_wait
+        //     bl   fifo_pop_blocking   ; r0 = vector table -> VTOR
+        //     ... (stored to VTOR, then sp, then entry)
+        let core1_wait_at = w.len();
+        // Patch the core-0 branch now that the target is known: Thumb `bne`
+        // (T1) encodes a signed 8-bit halfword offset relative to pc+4.
+        {
+            let off = (core1_wait_at as i32) - ((core1_branch_index + 2) as i32);
+            assert!(
+                (-128..=127).contains(&off),
+                "core1 wait loop is out of Thumb-16 branch range ({off})"
+            );
+            // 0xD1xx is BNE (cond=1). 0xD0xx would be BEQ -- an easy mistake:
+            // the low nibble of the first byte is the *condition*, so the base
+            // for BNE is 0xD100, not 0xD000.
+            w[core1_branch_index] = 0xD100u16 | ((off as u16) & 0xFF);
+        }
+        w.extend_from_slice(&self.core1_wait_words());
+
+        for (i, hw) in w.iter().enumerate() {
+            self.put_u16(entry + i * 2, *hw);
+        }
+        self.code_cursor = entry + w.len() * 2;
         (entry as u32) | 1
+    }
+
+    /// The real bootrom's core-1 wait loop.
+    ///
+    /// `multicore_launch_core1_raw` sends `0, 0, 1, vector_table, sp, entry` and
+    /// **waits for core 1 to echo each word back** before sending the next:
+    ///
+    /// ```c
+    /// do {
+    ///     uint cmd = cmd_sequence[seq];
+    ///     if (!cmd) { multicore_fifo_drain(); __sev(); }
+    ///     multicore_fifo_push_blocking(cmd);
+    ///     uint32_t response = multicore_fifo_pop_blocking();   // <-- blocks
+    ///     seq = cmd == response ? seq + 1 : 0;
+    /// } while (seq < count_of(cmd_sequence));
+    /// ```
+    ///
+    /// So the handler must echo every word. Consuming without echoing wedges
+    /// core 0 on its first `pop_blocking`, which is exactly what happened before
+    /// this was understood.
+    ///
+    /// After the final word the sequence has already set `SP` (word 5), so core 1
+    /// jumps to the entry point (word 6) with the launcher's stack in place.
+    /// pico-sdk's `core1_trampoline` is `pop {r0, r1, pc}`, which means the real
+    /// ROM pushes nothing extra: the trampoline pops the frame that
+    /// `multicore_launch_core1`'s wrapper placed on the supplied stack.
+    ///
+    /// ```text
+    ///  poll: ldr  r1, [r6, #0x50]   ; FIFO_ST
+    ///        lsls r1, r1, #31       ; VLD -> N
+    ///        bpl  poll
+    ///        ldr  r0, [r6, #0x58]   ; FIFO_RD
+    /// ```
+    ///
+    /// Encodings are from `arm-none-eabi-as`, not derived by hand.
+    fn core1_wait_words(&self) -> Vec<u16> {
+        let mut w: Vec<u16> = Vec::new();
+
+
+        // r6 = SIO_BASE, live across the whole loop.
+        let (h0, h1) = movw(6, (SIO_BASE & 0xFFFF) as u16);
+        w.extend_from_slice(&[h0, h1]);
+        let (h0, h1) = movt(6, (SIO_BASE >> 16) as u16);
+        w.extend_from_slice(&[h0, h1]);
+
+        let loop_head = w.len();
+
+        // poll + echo, inlined at every read.
+        //   6d31  ldr  r1, [r6, #0x50]
+        //   07c9  lsls r1, r1, #31
+        //   d5fc  bpl  poll
+        //   6db0  ldr  r0, [r6, #0x58]   ; read the word
+        //   6570  str  r0, [r6, #0x54]   ; echo it back to core 0
+        let poll_echo = |w: &mut Vec<u16>| {
+            w.push(0x6D31);
+            w.push(0x07C9);
+            w.push(0xD5FC);
+            w.push(0x6DB0);
+            w.push(0x6570);
+        };
+
+        let mut resync: Vec<usize> = Vec::new();
+        for expected in [0u16, 0, 1] {
+            poll_echo(&mut w);
+            w.push(0x2800 | (expected & 0xFF)); // cmp r0, #expected
+            resync.push(w.len());
+            w.push(0xD100); // bne loop_head (patched below)
+        }
+
+        // Word 4: vector table -> VTOR (0xE000_ED08).
+        poll_echo(&mut w);
+        let (h0, h1) = movw(reg::R1, 0xED08);
+        w.extend_from_slice(&[h0, h1]);
+        let (h0, h1) = movt(reg::R1, 0xE000);
+        w.extend_from_slice(&[h0, h1]);
+        w.push(0x6008); // str r0, [r1, #0]
+
+        // Word 5: stack pointer.
+        poll_echo(&mut w);
+        w.push(0x4685); // mov sp, r0
+
+        // Word 6: entry point.
+        poll_echo(&mut w);
+        w.push(0x4700); // bx r0
+
+        // Patch the resync branches back to the loop head.
+        for at in resync {
+            let off = (loop_head as i32) - ((at + 2) as i32);
+            assert!(
+                (-128..=127).contains(&off),
+                "core1 resync branch out of range ({off})"
+            );
+            w[at] = 0xD100 | ((off as i16 as u16) & 0xFF);
+        }
+        w
+    }
+
+    /// Emit the BOOTRAM servicing the real mask ROM performs during startup.
+    ///
+    /// pico-sdk's `runtime_init_bootrom_locking_enable` spins on
+    /// `BOOTRAM+0x828` until it reads non-zero:
+    ///
+    /// ```asm
+    /// ldr r2, =0x400e0000
+    /// 1: ldr r3, [r2, #0x828]
+    ///    cmp r3, #0
+    ///    beq 1b
+    /// ```
+    ///
+    /// The real ROM writes it as part of its boot; a synthetic ROM has to do the
+    /// same or startup never proceeds. This is emitted into the reset stub,
+    /// before the branch into the application.
+    /// Words that write 1 to `BOOTRAM + 0x828`, as the real mask ROM does.
+    fn bootram_init_words(&self) -> Vec<u16> {
+        let mut w: Vec<u16> = Vec::new();
+        // r2 = 0x400E_0000
+        let (h0, h1) = movw(2, 0x0000);
+        w.extend_from_slice(&[h0, h1]);
+        let (h0, h1) = movt(2, 0x400E);
+        w.extend_from_slice(&[h0, h1]);
+        // r3 = 1
+        w.push(0x2301);
+        // str r3, [r2, #0x828]
+        let (h0, h1) = str_imm12(2, 3, 0x828);
+        w.extend_from_slice(&[h0, h1]);
+        w
     }
 }
 
@@ -443,6 +648,15 @@ fn lookup_routine(table_addr: u16) -> Vec<u16> {
     w
 }
 
+/// Encode `str Rt, [Rn, #imm12]` (Thumb-32, T3 encoding).
+///
+/// Verified against `arm-none-eabi-as`: `str r3, [r2, #0x828]` is `f8c2 3828`.
+fn str_imm12(rn: u16, rt: u16, imm12: u16) -> (u16, u16) {
+    let hw0 = 0xf8c0 | (rn & 0xF);
+    let hw1 = ((rt & 0xF) << 12) | (imm12 & 0x0FFF);
+    (hw0, hw1)
+}
+
 /// Encode `movt Rd, #imm16` (Thumb-32, T1 encoding).
 ///
 /// Same field layout as [`movw`] but with the `11110 i 10 1100` prefix.
@@ -489,6 +703,8 @@ mod tests {
         assert_eq!(movw(3, 0x1207), (0xf241, 0x2307), "movw r3, #0x1207");
         assert_eq!(movw(12, 0x0a00), (0xf640, 0x2c00), "movw ip, #0x0a00");
         assert_eq!(movt(0, 0x1000), (0xf2c1, 0x0000), "movt r0, #0x1000");
+        assert_eq!(movt(2, 0x400e), (0xf2c4, 0x020e), "movt r2, #0x400e");
+        assert_eq!(str_imm12(2, 3, 0x828), (0xf8c2, 0x3828), "str r3, [r2, #0x828]");
     }
 
     #[test]

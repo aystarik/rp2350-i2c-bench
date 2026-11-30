@@ -1,0 +1,66 @@
+cmake_minimum_required(VERSION 3.13)
+include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)
+project(i2c_bench_fw C CXX ASM)
+set(CMAKE_C_STANDARD 11)
+pico_sdk_init()
+
+if (NOT DEFINED PICO_BOARD)
+    set(PICO_BOARD pico2)
+endif()
+
+# pico-examples' i2c_bus_scan, retargeted to the bench pin map (GPIO 4/5,
+# PIO1). The original example stays untouched in third_party/pico-examples.
+add_executable(i2c_bus_scan_bench
+    i2c_bus_scan.c
+    pio_i2c.c
+)
+pico_generate_pio_header(i2c_bus_scan_bench ${CMAKE_CURRENT_LIST_DIR}/../pico-examples/pio/i2c/i2c.pio)
+target_include_directories(i2c_bus_scan_bench PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+target_link_libraries(i2c_bus_scan_bench
+    pico_stdlib
+    hardware_pio
+    hardware_i2c
+)
+pico_enable_stdio_uart(i2c_bus_scan_bench 1)
+pico_enable_stdio_usb(i2c_bus_scan_bench 0)
+pico_add_extra_outputs(i2c_bus_scan_bench)
+
+add_executable(cmis_read_bench
+    cmis_read.c
+    pio_i2c.c
+)
+pico_generate_pio_header(cmis_read_bench ${CMAKE_CURRENT_LIST_DIR}/../pico-examples/pio/i2c/i2c.pio)
+target_include_directories(cmis_read_bench PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+target_link_libraries(cmis_read_bench
+    pico_stdlib
+    hardware_pio
+)
+pico_enable_stdio_uart(cmis_read_bench 1)
+pico_enable_stdio_usb(cmis_read_bench 0)
+pico_add_extra_outputs(cmis_read_bench)
+
+add_executable(two_core_probe
+    two_core_probe.c
+)
+target_link_libraries(two_core_probe
+    pico_stdlib
+    pico_multicore
+)
+pico_enable_stdio_uart(two_core_probe 1)
+pico_enable_stdio_usb(two_core_probe 0)
+pico_add_extra_outputs(two_core_probe)
+
+add_executable(i2c_cli
+    i2c_cli.c
+    pio_i2c.c
+)
+pico_generate_pio_header(i2c_cli ${CMAKE_CURRENT_LIST_DIR}/../pico-examples/pio/i2c/i2c.pio)
+target_include_directories(i2c_cli PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+target_link_libraries(i2c_cli
+    pico_stdlib
+    pico_multicore
+    hardware_pio
+)
+pico_enable_stdio_uart(i2c_cli 1)
+pico_enable_stdio_usb(i2c_cli 0)
+pico_add_extra_outputs(i2c_cli)

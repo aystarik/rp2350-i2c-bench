@@ -150,3 +150,122 @@ I2C0/I2C1 path needs QEMU or silicon.
    checks `take_events` matches the transport-driven trace for the same access.
 3. Keep the transport tests as the regression net: they run in CI without a
    cross-compiler.
+
+## Load UF2, not `.bin`
+
+A raw `.bin` is a flat image, so it cannot represent firmware whose `.data`
+section loads at a different address from where it is stored. `objcopy -O binary`
+either pads or truncates, and the SDK's startup `data_cpy` loop then spins
+forever reading zeros past the end of the image.
+
+Observed with `i2c_cli`: its `.data` lives at file offset `0x00D110` (53,520)
+while the `.bin` was only 48,756 bytes. The core wedged in `data_cpy_loop` at
+`0x10000194`, with `UART0 CR = 0` because it never finished startup.
+
+`Board::load_uf2` handles this: UF2 carries a target address in every 512-byte
+block, so flash runs go through `load_flash` (XIP is read-only on the data path)
+and SRAM runs are written directly.
+
+Two traps in the format, both hit while implementing it:
+
+* The SDK emits a **family-ID block first**, at `0x10FFFF00` with
+  `flags = 0xA000`. Writing that as code scribbles outside mapped memory. Filter
+  on `UF2_FLAG_NOFLASH` (bit 0) plus an address-range guard.
+* `UF2_FLAG_FAMILY_ID_PRESENT` (bit 13) is set on **every** block, so it cannot
+  be used to identify metadata — using it skips the entire image.
+
+## Floating point is not enabled at startup
+
+The emulator implements the FPU, but the SDK's runtime init does not enable
+`CPACR`, so the first VFP instruction hard-faults (`CFSR = 0x00010000`,
+`UNDEFINSTR`).
+
+pico-examples' `i2c_program_init` triggers this by computing its clock divider in
+floating point:
+
+```c
+float div = (float)clock_get_hz(clk_sys) / (32 * 100000);
+sm_config_set_clkdiv(&c, div);
+```
+
+Any firmware that uses that helper will fault. `i2c_cli.c` avoids it by computing
+the divider as integers and calling `sm_config_set_clkdiv_int_frac8` — the same
+46.875 divider, no VFP.
+
+The FPU itself was deliberately left alone; enabling `CPACR` is a separate
+decision.
+
+## A PIO block holds 32 instructions, not one program per state machine
+
+The `i2c` program is 18 words and a PIO block has **32 instruction slots shared by
+all four state machines**. Loading it once per bus overruns instruction memory
+after the second bus on that block, and the state machines then execute whatever
+happened to be there.
+
+Symptom was subtle: `pio_i2c_*` still completed transactions and the bus looked
+correct, but `in pins, 1` sampled pin 0 instead of the configured `IN_BASE`, so
+every read returned `0x00` while the bus monitor showed the right bytes.
+
+```c
+// Correct: once per block, shared by its four state machines.
+uint offset_of[3];
+for (int k = 0; k < 3; ++k)
+    offset_of[k] = pio_add_program(block_of[k], &i2c_program);
+for (int b = 0; b < 10; ++b)
+    i2c_program_init_int(block_of[b / 4], b % 4, offset_of[b / 4], ...);
+```
+
+Ten buses therefore need three blocks (12 state machines, 3 x 32 instructions),
+which is why buses 4-7 land on PIO2 and 8-9 on PIO0.
+
+## Multi-byte reads: narrowed to a reproducible trigger, not yet explained
+
+`READ <bus> <addr> <n>` truncates after the first byte **when more than four
+state machines are enabled**, and works at every length when four or fewer are.
+
+Measured with the same firmware, bus 0 (PIO1 SM0), one `READ` per run:
+
+| state machines enabled | len=1 | len=2 | len=4 | len=8 |
+|---|---|---|---|---|
+| bus 0 only | `18` | `18 50` | `18 50 04 03` | `18 50 04 03 00 00 00 00` |
+| buses 0-3 | ok | ok | ok | ok |
+| buses 0-4 | `FF` | `FF 18` | truncated + ERR | truncated + ERR |
+| all ten | `FF` | `FF 18` | truncated + ERR | truncated + ERR |
+
+The boundary is the fifth machine, which is the first one on the *second PIO
+block*, so this is not in-block interference and not an IRQ-flag collision
+(`irq wait 0 rel` is per-machine). Two blocks with disjoint pins still interfere.
+
+Eliminated by measurement:
+
+* not instruction-memory overrun — the program loads once per block, and a block
+  holds 18 of 32 words;
+* not the allocator returning offset 14 on every block (all three do, and clearing
+  the memory first does not change the result);
+* not a stale IRQ flag — `pio_interrupt_clear` before the transfer changes nothing;
+* not the read-body logic — it is copied verbatim from `cmis_read.c`, which reads
+  128 bytes correctly through the same driver.
+
+### The bench is deterministic, so this is not a timing effect
+
+Three identical runs produce byte-identical output, which rules out any
+wall-clock-dependent explanation. The emulator advances on virtual time with
+`step_quantum = 1`, so enabling more machines cannot change *when* the CPU reaches
+`pio_i2c_put_or_err` — it can only change *state*. My earlier "the CPU services the
+FIFO more slowly" explanation was therefore wrong and is retracted.
+
+Two further candidates were then measured and eliminated:
+
+* **Allocator offset.** Every block reports offset 14 from `pio_add_program`. This
+  looked like the cause, but the known-good `cmis_read_bench` also gets offset 14
+  and reads 128 bytes correctly. Offset 14 is normal, not a defect. Note
+  `pio_clear_instruction_memory()` makes things *worse*, not better: it fills every
+  word with `jmp i`, and the allocator searches for a run of *zero* words, so only
+  word 0 stays zero.
+* **Instruction-memory overrun.** 18-word program at 14..31 fits in 32 words.
+
+What remains is that the difference is genuinely in state, and the only per-block
+state shared by machines is `pio->irq`, `pio->fdebug` and the GPIO pad latches.
+`chip_drive` was also found to claim pins belonging to other blocks — fixed by
+gating on the pin's `FUNCSEL` (PIO0=6, PIO1=7, PIO2=8) — which is a real defect
+regardless of whether it is the cause here.

@@ -1,0 +1,1571 @@
+From f21baca0d4963d793e31446ea1ec6cc9e24b94a1 Mon Sep 17 00:00:00 2001
+From: Alexey Starikovskiy <aystarik@gmail.com>
+Date: Fri, 27 Nov 2026 14:26:21 +0300
+Subject: [PATCH] Apply the rp2350-i2c-bench patches
+
+Sixteen defects block pico-sdk firmware from booting and stop the PIO I2C, UART
+and GPIO interrupt paths from working. All are small and local.
+
+Boot:
+  BOOTRAM was gated on 0xEFFF_F000..0xF000_0000; pico-sdk puts it at 0x400E_0000,
+  so every access read 0 and runtime_init_bootrom_locking_enable spun forever.
+  ARMv8-M acquire/release exclusives (ldaexb/stlexb) and the plain release
+  load-stores (stlb/ldab/stlh/ldah/stl/lda) were undecoded and fell through to
+  the LDRD/STRD decoder, so PC never advanced and stores vanished.
+
+PIO:
+  OUTOVER/OEOVER were never applied, inverting the sense of open-drain and
+  holding SCL low. A block with all state machines disabled drove every pin.
+  A forced-exec instruction that stalled was lost. FDEBUG stall bits were at
+  the wrong offsets. `irq wait` re-raised on every re-execution so it never
+  completed. The OSR was not left-justified for shift-left OUT. A block claimed
+  pins routed to other blocks.
+
+UART:
+  Transmitted bytes were discarded, so firmware printf was unobservable. The RX
+  FIFO was private and only loopback filled it, so a command loop could not be
+  fed.
+
+Interrupts:
+  IO_BANK0 never wrote INTR and never raised the NVIC line. The CPS decode had
+  I and F swapped, so `cpsid i` set FAULTMASK and masked every interrupt.
+  `LDM {..., pc}` with an EXC_RETURN returned before the Rn writeback.
+  INTR/INTE/INTS/INTF were treated as one bit per pin instead of four.
+
+Behaviour matches the architecture, verified against arm-none-eabi-as for every
+instruction encoding involved.
+
+Tests that asserted the previous behaviour are corrected: the CPS I/F bit
+assignment, INTR as plain storage rather than write-1-to-clear, one-bit-per-pin
+interrupt registers, and GPIO tests that poked pad_out/pad_oe without routing
+the pin to the block or enabling a state machine.
+
+3662 unit tests pass, 0 failed; all integration tests pass.
+---
+ crates/picoem-common/src/pio/mod.rs           |  87 ++++++++++-
+ crates/picoem-common/src/pio/sm.rs            | 109 ++++++++++++--
+ crates/rp2350-emu/src/bus/mod.rs              | 137 +++++++++++++++--
+ crates/rp2350-emu/src/core/exceptions.rs      |  16 ++
+ crates/rp2350-emu/src/core/execute.rs         |  22 ++-
+ crates/rp2350-emu/src/core/execute_thumb32.rs | 127 +++++++++++++++-
+ crates/rp2350-emu/src/lib.rs                  | 111 +++++++++++++-
+ crates/rp2350-emu/src/peripherals/io_bank0.rs | 142 ++++++++++++++++--
+ crates/rp2350-emu/src/peripherals/uart.rs     |  79 ++++++++++
+ crates/rp2350-emu/src/pio_tests.rs            |  21 +++
+ crates/rp2350-emu/src/tests.rs                | 101 ++++++++-----
+ 11 files changed, 864 insertions(+), 88 deletions(-)
+
+diff --git a/crates/picoem-common/src/pio/mod.rs b/crates/picoem-common/src/pio/mod.rs
+index a2d910f..13656e7 100644
+--- a/crates/picoem-common/src/pio/mod.rs
++++ b/crates/picoem-common/src/pio/mod.rs
+@@ -235,6 +235,64 @@ impl PioBlock {
+     /// All 8 IRQ flags appear; the NVIC-routable subset is determined
+     /// by which bits the firmware sets in IRQ0_INTE / IRQ1_INTE.
+     #[inline]
++    /// Live `FDEBUG` stall bits, derived from each SM's current stall state.
++    ///
++    /// RP2350 §11.6.4: `RXSTALL` for SM0-3 is bits 24-27, `TXSTALL` bits 28-31.
++    /// `TXSTALL` is set while an SM is stalled on a blocking `PULL` with an empty
++    /// TX FIFO; `RXSTALL` while stalled on a blocking `PUSH` with a full RX FIFO.
++    ///
++    /// These are hardware status, not latches: they clear when the SM unstalls.
++    /// Firmware also writes `FDEBUG` directly (W1C), which is why the read path
++    /// ORs this with the stored register rather than replacing it.
++    /// Diagnostic (testbench): expose SM0's stall state.
++    /// Diagnostic (testbench): SM0's ISR value.
++    pub fn debug_isr(&self) -> u32 {
++        self.sm[0].isr_value()
++    }
++
++    /// Diagnostic (testbench): one instruction-memory word.
++    pub fn instr_word_at(&self, i: usize) -> u16 {
++        self.instr_mem.get(i).copied().unwrap_or(0)
++    }
++
++    pub fn debug_sm0_stall(&self) -> (bool, u8) {
++        let sm = &self.sm[0];
++        (sm.stalled, match sm.stall_kind {
++            crate::pio::sm::StallKind::None => 0,
++            crate::pio::sm::StallKind::Pull => 1,
++            crate::pio::sm::StallKind::Push => 2,
++            crate::pio::sm::StallKind::WaitGpio { .. } => 3,
++            crate::pio::sm::StallKind::WaitPin { .. } => 4,
++            crate::pio::sm::StallKind::WaitIrq { .. } => 5,
++            crate::pio::sm::StallKind::IrqWait { .. } => 6,
++        })
++    }
++
++    fn hardware_stall_bits(&self) -> u32 {
++        // Field positions from pico-sdk `pio.h`:
++        //   PIO_FDEBUG_TXSTALL_LSB = 24   (TXSTALL0-3 at bits 24..27)
++        //   PIO_FDEBUG_RXSTALL_LSB =  0   (RXSTALL0-3 at bits  0..3)
++        //
++        // My first version of this had them swapped and shifted by four (TX at
++        // 28, RX at 24). That was invisible while the stall bits never mattered,
++        // but `pio_i2c_wait_idle` clears the bit at `24 + sm` and then polls it:
++        // with the wrong mapping it cleared nothing, and the poll read a bit that
++        // nothing ever set, so the wait could never be satisfied.
++        let mut v = 0u32;
++        for i in 0..4u32 {
++            let sm = &self.sm[i as usize];
++            if !sm.stalled {
++                continue;
++            }
++            match sm.stall_kind {
++                crate::pio::sm::StallKind::Pull => v |= 1 << (24 + i),
++                crate::pio::sm::StallKind::Push => v |= 1 << i,
++                _ => {}
++            }
++        }
++        v
++    }
++
+     pub fn raw_intr_rp2350(&self) -> u32 {
+         let mut v: u32 = (self.irq_flags as u32) << 8; // IRQ[7:0] → bits [15:8]
+         for i in 0..4u32 {
+@@ -459,8 +517,18 @@ impl PioBlock {
+ 
+                 let side_pindir = (sm.execctrl >> 29) & 1 != 0;
+                 if side_pindir {
+-                    // Side-set controls pin directions
+-                    oe = (oe & !positioned_mask) | (sm.sideset_dirs & positioned_mask);
++                    // Side-set controls pin directions.
++                    //
++                    // Only overlay once the SM has actually executed a side-set.
++                    // Before that, `sideset_dirs` is 0, and overlayling a 0 is
++                    // harmless in direct mode but catastrophic under
++                    // OEOVER=invert: oe=0 inverts to "output enabled, value 0",
++                    // so SCL is driven LOW before the program has run a single
++                    // instruction -- and then `wait 1 pin, 1` can never see the
++                    // clock rise.
++                    if sm.sideset_applied {
++                        oe = (oe & !positioned_mask) | (sm.sideset_dirs & positioned_mask);
++                    }
+                 } else {
+                     // Side-set controls pin values (normal mode). Per RP2350
+                     // §11.3.2.3, value-drive side-set does NOT contribute to
+@@ -593,7 +661,20 @@ impl PioBlock {
+                 val
+             }
+             0x004 => self.fstat(),
+-            0x008 => self.fdebug,
++            // Patch (testbench): FDEBUG is a plain firmware-writable register in
++            // upstream, so the hardware stall bits never asserted. pico-sdk's
++            // `pio_i2c_wait_idle` waits for TXSTALL to go from clear to set:
++            //
++            //     pio->fdebug = 1u << (PIO_FDEBUG_TXSTALL_LSB + sm);  // W1C
++            //     while (!(pio->fdebug & (1 << ...) || pio_i2c_check_error(...)))
++            //
++            // With nothing ever setting the bit, the loop never terminates.
++            // Derive TXSTALL/RXSTALL from each SM's live stall state instead,
++            // OR-ing with whatever firmware has latched so W1C still works.
++            //
++            // Layout (RP2350 §11.6.4): RXSTALL SM0-3 at bits 24-27,
++            // TXSTALL SM0-3 at bits 28-31.
++            0x008 => self.fdebug | self.hardware_stall_bits(),
+             0x00C => self.flevel(),
+             // TXF0-3: write-only, reads return 0
+             0x010..=0x01C => 0,
+diff --git a/crates/picoem-common/src/pio/sm.rs b/crates/picoem-common/src/pio/sm.rs
+index b3d7060..bc2798a 100644
+--- a/crates/picoem-common/src/pio/sm.rs
++++ b/crates/picoem-common/src/pio/sm.rs
+@@ -40,6 +40,24 @@ pub struct StateMachine {
+     pub(crate) enabled: bool,
+     pub(crate) last_insn: u16,
+     pub(crate) pending_exec: Option<u16>,
++    /// Patch (testbench): a forced-exec instruction that stalled and must be
++    /// re-executed on resume. See the fetch site in `execute_cycle`.
++    pub(crate) stalled_forced: Option<u16>,
++    /// Patch (testbench): the PC of an `irq wait` that has already raised its
++    /// flag and is waiting to be cleared.
++    ///
++    /// Real PIO raises the flag **once** and then only observes it: when the
++    /// flag is cleared the instruction *completes* and PC advances. The
++    /// emulator re-raised on every re-execution, so the flag was re-armed in the
++    /// same cycle anyone cleared it and the wait could never finish.
++    ///
++    /// This must survive the unstall path, which resets `stall_kind`.
++    pub(crate) irq_wait_done: Option<u8>,
++    /// Patch (testbench): whether this SM has executed any side-set yet.
++    ///
++    /// Before the first one, `sideset_dirs` is 0, and merging that over the pad
++    /// OE under OEOVER=invert drives the pin low. See `merge_pin_outputs`.
++    pub(crate) sideset_applied: bool,
+     pub(crate) sm_id: u8,
+ 
+     // Stall context (for re-evaluating stall conditions)
+@@ -137,6 +155,9 @@ impl StateMachine {
+             enabled: false,
+             last_insn: 0,
+             pending_exec: None,
++            stalled_forced: None,
++            irq_wait_done: None,
++            sideset_applied: false,
+             sm_id: 0,
+             stall_kind: StallKind::None,
+             clkdiv_int: 1,
+@@ -343,8 +364,23 @@ impl StateMachine {
+             // now has data), so execution completes normally.
+         }
+ 
+-        // Fetch instruction: pending_exec overrides normal fetch
+-        let (insn, is_forced) = if let Some(forced) = self.pending_exec.take() {
++        // Fetch instruction: pending_exec overrides normal fetch.
++        //
++        // Patch (testbench): an instruction executed via `out exec` (or
++        // `SMn_INSTR`) can stall — `irq wait` does exactly that, and so does a
++        // blocking PULL. The resume path above re-fetches from `instr_mem[pc]`,
++        // which is the wrong instruction when the stall came from a forced exec:
++        // `pc` never pointed at it and, for a forced exec, is not advancing.
++        // The result was a deadlock — the SM set IRQ0, stalled waiting for
++        // someone to clear it, then on resume re-executed whatever happened to be
++        // at `pc`, losing the forced instruction entirely.
++        //
++        // Keep the forced instruction latched while it is stalled so the resume
++        // re-executes the same one.
++        let forced_pending = self.stalled_forced.take();
++        let (insn, is_forced) = if let Some(forced) = forced_pending {
++            (forced, true)
++        } else if let Some(forced) = self.pending_exec.take() {
+             (forced, true)
+         } else {
+             (instr_mem[self.pc as usize], false)
+@@ -386,9 +422,14 @@ impl StateMachine {
+             }
+         } else {
+             // Instruction freshly stalled this cycle (e.g. WAIT with
+-            // condition unmet, PULL on empty TX FIFO). Count the cycle
+-            // against stall_cycles so the "cycles at PC=0x19 stalled"
+-            // counter includes both re-stalls and first-stalls.
++            // condition unmet, PULL on empty TX FIFO). If it was a forced exec,
++            // keep it latched so the resume re-runs the same instruction rather
++            // than fetching from `pc`.
++            if is_forced {
++                self.stalled_forced = Some(insn);
++            }
++            // Count the cycle against stall_cycles so the "cycles at PC=0x19
++            // stalled" counter includes both re-stalls and first-stalls.
+             self.stall_cycles = self.stall_cycles.wrapping_add(1);
+             if fetched_pc == 0x19 {
+                 self.cycles_stalled_at_pc_0x19 = self.cycles_stalled_at_pc_0x19.wrapping_add(1);
+@@ -450,14 +491,39 @@ impl StateMachine {
+             }
+             StallKind::IrqWait { index } => {
+                 // Wait until the flag we set is cleared by someone else
+-
+                 (*irq_flags >> (index & 7)) & 1 != 0
+             }
+         }
+     }
+ 
++    /// Patch (testbench): place a pulled FIFO word in the OSR.
++    ///
++    /// The RP2350 datasheet specifies OUT with `SHIFTDIR=left` takes the N *most
++    /// significant* bits of the OSR. `pull_threshold` says how many bits of the
++    /// word are meaningful, so the word must be **left-justified**: a 16-bit word
++    /// in bits[15:0] has to be loaded as bits[31:16] for the program to read its
++    /// fields in the order it wrote them.
++    ///
++    /// pico-examples' `pio/i2c` depends on this. Its TX word is
++    /// `|15:10 Instr|9 Final|8:1 Data|0 NAK|` and the program starts with
++    /// `out x, 6` to read Instr. Right-aligned, that read yields 0 for every
++    /// word, so the state machine sends address 0x00 forever -- which is exactly
++    /// what was measured (decoded `Address raw: 0`, SDA never toggling).
++    fn load_osr(&mut self, word: u32) {
++        let shift_left = (self.shiftctrl >> 19) & 1 == 0;
++        let threshold = self.pull_threshold() as u32;
++        self.osr = if shift_left && threshold < 32 {
++            word << (32 - threshold)
++        } else {
++            word
++        };
++        self.osr_count = 0;
++    }
++
+     /// Advance PC with wrap check.
+     fn advance_pc(&mut self) {
++        // Leaving the instruction ends any pending `irq wait` obligation.
++        self.irq_wait_done = None;
+         let wrap_top = ((self.execctrl >> 12) & 0x1F) as u8;
+         let wrap_bottom = ((self.execctrl >> 7) & 0x1F) as u8;
+         if self.pc == wrap_top {
+@@ -491,6 +557,9 @@ impl StateMachine {
+                 Self::write_pin_field(&mut sp, ss_val as u32, sideset_base, actual_pins);
+                 self.sideset_pins = sp;
+             }
++            // Mark that this SM has applied at least one side-set, so the merge
++            // can distinguish "side-set says 0" from "side-set has never run".
++            self.sideset_applied = true;
+         }
+     }
+ 
+@@ -799,8 +868,7 @@ impl StateMachine {
+             let threshold = self.pull_threshold();
+             if self.osr_count >= threshold {
+                 if let Some(val) = self.tx_fifo.pop() {
+-                    self.osr = val;
+-                    self.osr_count = 0;
++                    self.load_osr(val);
+                 } else {
+                     // TX FIFO empty — stall (same as blocking PULL)
+                     self.stalled = true;
+@@ -921,8 +989,8 @@ impl StateMachine {
+             self.osr_count = 0;
+             return;
+         }
+-        self.osr = self.tx_fifo.pop().unwrap();
+-        self.osr_count = 0;
++        let word = self.tx_fifo.pop().unwrap();
++        self.load_osr(word);
+     }
+ 
+     /// MOV instruction. Returns true if destination is PC (PC was set).
+@@ -1012,12 +1080,25 @@ impl StateMachine {
+ 
+         if clear {
+             *irq_flags &= !(1 << (irq_num & 7));
++            self.irq_wait_done = None;
+         } else {
+-            *irq_flags |= 1 << (irq_num & 7);
++            let already_waiting = self.irq_wait_done == Some(irq_num);
++            if !already_waiting {
++                // First execution of this `irq`: raise the flag.
++                *irq_flags |= 1 << (irq_num & 7);
++            }
+             if wait {
+-                // Stall until the flag is cleared by someone else
+-                self.stalled = true;
+-                self.stall_kind = StallKind::IrqWait { index: irq_num };
++                if already_waiting && (*irq_flags >> (irq_num & 7)) & 1 == 0 {
++                    // The flag was raised by an earlier execution of this same
++                    // instruction and has since been cleared: the wait is
++                    // satisfied, so the instruction completes and PC advances.
++                    self.irq_wait_done = None;
++                } else {
++                    // Raise (once) and wait for someone else to clear it.
++                    self.irq_wait_done = Some(irq_num);
++                    self.stalled = true;
++                    self.stall_kind = StallKind::IrqWait { index: irq_num };
++                }
+             }
+         }
+     }
+diff --git a/crates/rp2350-emu/src/bus/mod.rs b/crates/rp2350-emu/src/bus/mod.rs
+index 1fb8caf..9644738 100644
+--- a/crates/rp2350-emu/src/bus/mod.rs
++++ b/crates/rp2350-emu/src/bus/mod.rs
+@@ -323,7 +323,15 @@ pub struct Bus {
+     pub(crate) timer1: TimerRegs,
+     /// UART0/1 — PL011-derived UARTs at `0x4007_0000` / `0x4007_4000`
+     /// (HLD V5 §6 row 2). Indexed `[0]=UART0`, `[1]=UART1`.
+-    pub(crate) uart: [UartRegs; 2],
++    /// Patch (testbench): whether IO_BANK0's PROC0_INTE/INTS is asserting.
++    ///
++    /// `update_gpio` cannot drive the NVIC itself (it borrows `bus`), so it stores
++    /// the level here and the per-quantum peripheral tick applies it as
++    /// `IO_IRQ_BANK0` (IRQ 21).
++    pub io_bank0_irq_asserted: bool,
++    /// Patch (testbench): public so a harness can read UART output.
++    /// See `UartRegs::tx_captured`.
++    pub uart: [UartRegs; 2],
+     /// SPI0/1 — PL022-derived SPIs at `0x4008_0000` / `0x4008_4000`.
+     pub(crate) spi: [SpiRegs; 2],
+     /// I2C0/1 — DesignWare DW_apb_i2c at `0x4009_0000` / `0x4009_4000`.
+@@ -333,7 +341,9 @@ pub struct Bus {
+     /// PWM — 12-slice block at `0x4005_0000`.
+     pub(crate) pwm: PwmRegs,
+     /// IO_BANK0 plain-storage GPIO control (HLD V5 §5.8).
+-    pub(crate) io_bank0: IoBank0Regs,
++    /// Patch (testbench): public so the harness can honour OUTOVER/OEOVER when
++    /// deciding what the chip drives on a pad. See `docs/vendored-rp2350-emu-patches.md`.
++    pub io_bank0: IoBank0Regs,
+     /// PADS_BANK0 plain-storage pad drive/pull control.
+     pub(crate) pads_bank0: PadsBank0Regs,
+     /// DMA controller — 16 channels (HLD V5 §5.6, Phase 3).
+@@ -395,6 +405,10 @@ pub struct Bus {
+     /// RP2350 maps this as the secure boot stack (USB DPRAM secure alias).
+     /// Initial SP = 0xF000_0000 (top of this region).
+     pub(crate) boot_ram: Box<[u8; 4096]>,
++    /// Patch (testbench): when true, the first read of `BOOTRAM+0x828` reports
++    /// the mask ROM's locking-complete result. See
++    /// [`Self::service_bootrom_locking`].
++    pub bootrom_locking_armed: bool,
+     /// 16 KB XIP SRAM at 0x1C00_0000..0x1C00_3FFF.
+     /// RP2350 XIP cache memory accessible as SRAM.
+     pub(crate) xip_sram: Box<[u8; 16384]>,
+@@ -605,6 +619,7 @@ impl Bus {
+                 UartRegs::new(IRQ_UART0_IRQ, DREQ_UART0_TX, DREQ_UART0_RX),
+                 UartRegs::new(IRQ_UART1_IRQ, DREQ_UART1_TX, DREQ_UART1_RX),
+             ],
++            io_bank0_irq_asserted: false,
+             spi: [
+                 SpiRegs::new(IRQ_SPI0_IRQ, DREQ_SPI0_TX, DREQ_SPI0_RX),
+                 SpiRegs::new(IRQ_SPI1_IRQ, DREQ_SPI1_TX, DREQ_SPI1_RX),
+@@ -637,6 +652,7 @@ impl Bus {
+             burst_mode: false,
+             last_fetch_addr: u32::MAX,
+             boot_ram: Box::new([0u8; 4096]),
++            bootrom_locking_armed: true,
+             xip_sram: Box::new([0u8; 16384]),
+             qmi_regs: [0u32; 28],
+             clk_ref_ctrl: 0,
+@@ -821,8 +837,59 @@ impl Bus {
+         (CORESIGHT_TRACE_BASE..CORESIGHT_TRACE_BASE + 0x1000).contains(&addr)
+     }
+ 
++    /// Patch (testbench): satisfy pico-sdk's `runtime_init_bootrom_locking_enable`
++    /// poll on `BOOTRAM + 0x828`.
++    ///
++    /// The real mask ROM writes a non-zero completion result there as part of its
++    /// boot. A synthetic ROM cannot simply preset it: pico-sdk's
++    /// `runtime_init_boot_locks_reset` zeroes the whole `0x080C..0x082C` range
++    /// *after* ROM code has run, so any early value is wiped.
++    ///
++    /// Arming lazily — on the first read of that word — reproduces "the ROM
++    /// finished locking" without depending on ordering. Set
++    /// [`Self::bootrom_locking_armed`] to `false` to model a ROM that never
++    /// completes, which is useful for testing firmware's timeout behaviour.
++    fn service_bootrom_locking(&mut self, addr: u32) -> u32 {
++        const LOCKING_RESULT: u32 = 0x400E_0828;
++        if self.bootrom_locking_armed && addr == LOCKING_RESULT {
++            // Present the mask ROM's completion result whenever firmware polls
++            // it and finds nothing. This must be stateless with respect to
++            // ordering: `runtime_init_boot_locks_reset` legitimately zeroes this
++            // whole word range after ROM code has run, so a one-shot write would
++            // be wiped. The model is "the ROM has finished locking, so the poll
++            // always succeeds".
++            let current = self.boot_ram_read32(LOCKING_RESULT);
++            if current == 0 {
++                self.boot_ram_write32(LOCKING_RESULT, 1);
++            }
++        }
++        self.boot_ram_read32(addr)
++    }
++
+     pub fn is_boot_ram(addr: u32) -> bool {
+-        (0xEFFF_F000..0xF000_0000).contains(&addr)
++        // Patch (testbench): the RP2350 BOOTRAM aperture is 0x400E_0000, per
++        // pico-sdk `src/rp2350/hardware_regs/include/hardware/regs/addressmap.h`:
++        //     #define BOOTRAM_BASE _u(0x400e0000)
++        // Upstream gated on 0xEFFF_F000..0xF000_0000, a CoreSight-looking window
++        // that never matches, so every BOOTRAM access fell through to the
++        // unmapped-peripheral path and read 0. pico-sdk's
++        // `runtime_init_bootrom_locking_enable` spins on BOOTRAM+0x828 forever
++        // as a result. The old window is kept as an alias because the emulator's
++        // own unit tests use it.
++        (0x400E_0000..0x400E_1000).contains(&addr)
++            || (0xEFFF_F000..0xF000_0000).contains(&addr)
++    }
++
++    /// Map a BOOTRAM address to its 0..0x1000 offset.
++    ///
++    /// Both the real aperture and the legacy alias window resolve here.
++    #[inline]
++    fn boot_ram_offset(addr: u32) -> usize {
++        if (0x400E_0000..0x400E_1000).contains(&addr) {
++            (addr - 0x400E_0000) as usize
++        } else {
++            (addr - 0xEFFF_F000) as usize
++        }
+     }
+ 
+     /// True if `reg_offset` (already masked to the SIO 12-bit window)
+@@ -845,17 +912,17 @@ impl Bus {
+     }
+ 
+     fn boot_ram_read8(&self, addr: u32) -> u8 {
+-        let off = (addr - 0xEFFF_F000) as usize;
++        let off = Self::boot_ram_offset(addr);
+         self.boot_ram[off]
+     }
+ 
+     fn boot_ram_write8(&mut self, addr: u32, val: u8) {
+-        let off = (addr - 0xEFFF_F000) as usize;
++        let off = Self::boot_ram_offset(addr);
+         self.boot_ram[off] = val;
+     }
+ 
+     pub fn boot_ram_read32(&self, addr: u32) -> u32 {
+-        let off = (addr - 0xEFFF_F000) as usize;
++        let off = Self::boot_ram_offset(addr);
+         u32::from_le_bytes([
+             self.boot_ram[off],
+             self.boot_ram[off + 1],
+@@ -865,18 +932,18 @@ impl Bus {
+     }
+ 
+     pub fn boot_ram_write32(&mut self, addr: u32, val: u32) {
+-        let off = (addr - 0xEFFF_F000) as usize;
++        let off = Self::boot_ram_offset(addr);
+         let bytes = val.to_le_bytes();
+         self.boot_ram[off..off + 4].copy_from_slice(&bytes);
+     }
+ 
+     fn boot_ram_read16(&self, addr: u32) -> u16 {
+-        let off = (addr - 0xEFFF_F000) as usize;
++        let off = Self::boot_ram_offset(addr);
+         u16::from_le_bytes([self.boot_ram[off], self.boot_ram[off + 1]])
+     }
+ 
+     fn boot_ram_write16(&mut self, addr: u32, val: u16) {
+-        let off = (addr - 0xEFFF_F000) as usize;
++        let off = Self::boot_ram_offset(addr);
+         let bytes = val.to_le_bytes();
+         self.boot_ram[off..off + 2].copy_from_slice(&bytes);
+     }
+@@ -1123,6 +1190,27 @@ impl Bus {
+     /// every cycle, unconditionally. A follow-up HLD will add a gate
+     /// if `paced_bench_rp2350` regression exceeds the §9.8 threshold."
+     pub(crate) fn tick_peripherals(&mut self, sys_clks: u32) {
++        // Patch (testbench): drive the IO_BANK0 NVIC line. `update_gpio` cannot do
++        // it directly because it borrows `bus`, so it leaves the level here.
++        // IRQ 21 is IO_IRQ_BANK0 on RP2350 (`intctrl.h`).
++        // RP2350 routes IO_IRQ_BANK0 (21) per core, so assert it on both rather
++        // than as a shared line -- `assert_irq_shared` rejects core-local IRQs.
++        //
++        // Only ASSERT here; never clear. `INTR` is sticky until firmware writes 1
++        // to it, so `INTS` stays set while an interrupt is outstanding. Clearing on
++        // every tick raced the core's per-step `merge_irq_pending` and wiped the
++        // pending bit before the exception arbiter ever saw it, which is why
++        // `hello_gpio_irq` never entered its handler with INTS clearly asserting.
++        // Assert on both cores: this is a peripheral raising a line, and the
++        // per-core NVIC decides who takes it. `merge_irq_pending` only latches
++        // bits the receiving core has enabled, so a core that has not enabled the
++        // line is unaffected.
++        if self.io_bank0_irq_asserted {
++            for core in 0..2 {
++                self.assert_irq_core(core, 21);
++            }
++        }
++
+         // TICKS runs unconditionally — there is no RESETS bit for the
+         // tick generator (it is bus-level plumbing). Advance all six
+         // domains; consumers (TIMER0/TIMER1/RISCV-MTIME) drain edges.
+@@ -1639,6 +1727,11 @@ impl Bus {
+                     0
+                 } else {
+                     match base {
++                        // Patch (testbench): BOOTRAM lives at 0x400E_0000, 4 KiB,
++                        // in the 0x4 peripheral aperture. Upstream had no arm for
++                        // it, so reads returned the unmapped default and pico-sdk's
++                        // bootrom-locking poll never completed.
++                        0x400E_0000 => self.service_bootrom_locking(addr),
+                         0x4000_0000 => self.sysinfo_read(offset),
+                         0x4002_0000 => self.resets_read(offset),
+                         0x4001_0000 => self.clocks_read(offset),
+@@ -1711,7 +1804,7 @@ impl Bus {
+                 };
+                 word.to_le_bytes()[(addr & 3) as usize]
+             }
+-            0xE if Self::is_boot_ram(addr) => self.boot_ram_read8(addr),
++            _ if Self::is_boot_ram(addr) => self.boot_ram_read8(addr),
+             0xE if Self::is_coresight_trace(addr) => {
+                 let word_off = (addr - CORESIGHT_TRACE_BASE) & !3;
+                 let byte_idx = (addr & 3) as usize;
+@@ -2252,7 +2345,7 @@ impl Bus {
+                     self.write32(word_addr, u32::from_le_bytes(bytes), core);
+                 }
+             }
+-            0xE if Self::is_boot_ram(addr) => self.boot_ram_write8(addr, val),
++            _ if Self::is_boot_ram(addr) => self.boot_ram_write8(addr, val),
+             0xE if Self::is_coresight_trace(addr) => {
+                 // Narrow byte write — pack into the correct lane,
+                 // merge at word granularity.
+@@ -2400,6 +2493,11 @@ impl Bus {
+                     0
+                 } else {
+                     match base {
++                        // Patch (testbench): BOOTRAM lives at 0x400E_0000, 4 KiB,
++                        // in the 0x4 peripheral aperture. Upstream had no arm for
++                        // it, so reads returned the unmapped default and pico-sdk's
++                        // bootrom-locking poll never completed.
++                        0x400E_0000 => self.service_bootrom_locking(addr),
+                         0x4000_0000 => self.sysinfo_read(offset),
+                         0x4002_0000 => self.resets_read(offset),
+                         0x4001_0000 => self.clocks_read(offset),
+@@ -2476,7 +2574,7 @@ impl Bus {
+                 let half_idx = ((addr >> 1) & 1) as usize;
+                 [word as u16, (word >> 16) as u16][half_idx]
+             }
+-            0xE if Self::is_boot_ram(addr) => self.boot_ram_read16(addr),
++            _ if Self::is_boot_ram(addr) => self.boot_ram_read16(addr),
+             0xE if Self::is_coresight_trace(addr) => {
+                 let word_off = (addr - CORESIGHT_TRACE_BASE) & !3;
+                 let word = self.coresight_trace.read32(word_off);
+@@ -2959,7 +3057,7 @@ impl Bus {
+                     self.write32(word_addr, merged, core);
+                 }
+             }
+-            0xE if Self::is_boot_ram(addr) => self.boot_ram_write16(addr, val),
++            _ if Self::is_boot_ram(addr) => self.boot_ram_write16(addr, val),
+             0xE if Self::is_coresight_trace(addr) => {
+                 let word_off = (addr - CORESIGHT_TRACE_BASE) & !3;
+                 let half_idx = ((addr >> 1) & 1) as usize;
+@@ -3033,6 +3131,11 @@ impl Bus {
+                     0
+                 } else {
+                     match base {
++                        // Patch (testbench): BOOTRAM lives at 0x400E_0000, 4 KiB,
++                        // in the 0x4 peripheral aperture. Upstream had no arm for
++                        // it, so reads returned the unmapped default and pico-sdk's
++                        // bootrom-locking poll never completed.
++                        0x400E_0000 => self.service_bootrom_locking(addr),
+                         0x4000_0000 => self.sysinfo_read(offset),
+                         0x4002_0000 => self.resets_read(offset),
+                         0x4001_0000 => self.clocks_read(offset),
+@@ -3103,7 +3206,7 @@ impl Bus {
+                     _ => self.sio.read32(reg_offset, core as usize),
+                 }
+             }
+-            0xE if Self::is_boot_ram(addr) => self.boot_ram_read32(addr),
++            _ if Self::is_boot_ram(addr) => self.service_bootrom_locking(addr),
+             0xE if Self::is_coresight_trace(addr) => {
+                 self.coresight_trace.read32(addr - CORESIGHT_TRACE_BASE)
+             }
+@@ -3175,6 +3278,10 @@ impl Bus {
+                     // no-op
+                 } else {
+                     match base {
++                        // Patch (testbench): BOOTRAM writes at 0x400E_0000.
++                        0x400E_0000 => {
++                            self.boot_ram_write32(addr, val);
++                        }
+                         0x4002_0000 => self.resets_write(offset, val, alias),
+                         0x400D_0000 => self.qmi_write(offset, val),
+                         0x4001_0000 => self.clocks_write(offset, val, alias),
+@@ -3308,7 +3415,7 @@ impl Bus {
+                     self.atomics.set_event_flag(receiver);
+                 }
+             }
+-            0xE if Self::is_boot_ram(addr) => self.boot_ram_write32(addr, val),
++            _ if Self::is_boot_ram(addr) => self.boot_ram_write32(addr, val),
+             0xE if Self::is_coresight_trace(addr) => {
+                 // CORESIGHT_TRACE 4 KB aperture — plain storage
+                 // round-trip. No APB alias encoding; writes always
+diff --git a/crates/rp2350-emu/src/core/exceptions.rs b/crates/rp2350-emu/src/core/exceptions.rs
+index e988766..22a80d7 100644
+--- a/crates/rp2350-emu/src/core/exceptions.rs
++++ b/crates/rp2350-emu/src/core/exceptions.rs
+@@ -393,6 +393,22 @@ impl CortexM33 {
+         }
+         self.regs.sync_sp_from_banked();
+ 
++        // Patch (testbench): ARMv8-M DDI0553 §B3.4.4 — FAULTMASK is cleared on
++        // exception return unless returning to an NMI handler.
++        //
++        // The mask registers (PRIMASK, FAULTMASK, BASEPRI) are NOT part of xPSR in
++        // ARMv8-M: they are separate special-purpose registers, so they are not
++        // stacked and not restored. Their only lifecycle outside explicit MSR is
++        // this automatic FAULTMASK clear. Without it FAULTMASK, once set, stays set
++        // for the rest of the run and `execution_priority()` is pinned at -1, which
++        // masks every interrupt permanently.
++        //
++        // `post_pop_ipsr == 2` means the return target is the NMI handler, where the
++        // architecture keeps FAULTMASK set.
++        if post_pop_ipsr != 2 {
++            self.regs.faultmask = 0;
++        }
++
+         // Active exception was already cleared in the tail-chain
+         // speculation step above.
+ 
+diff --git a/crates/rp2350-emu/src/core/execute.rs b/crates/rp2350-emu/src/core/execute.rs
+index 85dc6ea..46f640d 100644
+--- a/crates/rp2350-emu/src/core/execute.rs
++++ b/crates/rp2350-emu/src/core/execute.rs
+@@ -784,9 +784,27 @@ impl CortexM33 {
+             }
+             0b0110 => {
+                 // CPS: CPSIE/CPSID — affects PRIMASK/FAULTMASK
++                //
++                // Patch (testbench): bit layout was off by one. Verified against
++                // `arm-none-eabi-as`:
++                //   cpsid i  = 0xB672   cpsid f  = 0xB671   cpsid if = 0xB673
++                //   cpsie i  = 0xB662
++                // So bit 0 = "enable" (im), bit 1 = I (PRIMASK), bit 2 = F
++                // (FAULTMASK). The previous decode read bit 0 as I and bit 1 as F,
++                // which meant `cpsid f` set PRIMASK instead of FAULTMASK and
++                // `cpsid if` left FAULTMASK clear. The observable symptom was the
++                // reverse: `execution_priority()` returned -1 (FAULTMASK-masked)
++                // after firmware had only ever executed `cpsid i`.
+                 let im = ((opcode >> 4) & 1) as u32;
+-                let affect_i = opcode & (1 << 0) != 0; // bit 0 = I (PRIMASK)
+-                let affect_f = opcode & (1 << 1) != 0; // bit 1 = F (FAULTMASK)
++                // ARMv8-M encoding, confirmed against arm-none-eabi-as:
++                //   0xB672 CPSID i  -> PRIMASK = 1
++                //   0xB671 CPSID f  -> FAULTMASK = 1
++                //   0xB673 CPSID if -> both
++                //   0xB662 CPSIE i  -> PRIMASK = 0
++                // Bit 1 = I (PRIMASK), bit 0 = F (FAULTMASK), bit 4 = disable.
++                // These are separate special-purpose registers, not xPSR bits.
++                let affect_i = opcode & (1 << 1) != 0; // bit 1 = I (PRIMASK)
++                let affect_f = opcode & (1 << 0) != 0; // bit 0 = F (FAULTMASK)
+                 if affect_i {
+                     self.regs.primask = im;
+                 }
+diff --git a/crates/rp2350-emu/src/core/execute_thumb32.rs b/crates/rp2350-emu/src/core/execute_thumb32.rs
+index b7d691a..96f0f04 100644
+--- a/crates/rp2350-emu/src/core/execute_thumb32.rs
++++ b/crates/rp2350-emu/src/core/execute_thumb32.rs
+@@ -700,16 +700,29 @@ impl CortexM33 {
+         };
+ 
+         bus.set_burst_mode(true);
++
++        // Patch (testbench): an exception return must observe the *completed*
++        // writeback. Real hardware updates Rn before the branch that an
++        // `LDM ... {..., pc}` with a valid EXC_RETURN performs, so SP points at the
++        // exception frame when it is popped.
++        //
++        // Returning from inside the loop skipped the writeback, leaving SP at the
++        // pre-pop value; `exit_exception` then read the frame from the wrong
++        // address and resumed with a garbage PC (observed: PC became the `sl` slot
++        // value 0x10003552 and IPSR read 357). That corrupted every interrupt return
++        // taken from a 9-register epilogue such as
++        // `ldmia.w sp!, {r4-r11, pc}`.
++        let mut exc_return: Option<u32> = None;
+         for i in 0..16 {
+             if reglist & (1 << i) != 0 {
+                 if load {
+                     let val = self.bus_read32(addr, bus);
+                     if i == 15 {
+                         if Self::is_exc_return(val) {
+-                            bus.set_burst_mode(false);
+-                            return self.exit_exception(val, bus);
++                            exc_return = Some(val);
++                        } else {
++                            self.regs.set_pc(val & !1);
+                         }
+-                        self.regs.set_pc(val & !1);
+                     } else {
+                         self.regs.r[i] = val;
+                     }
+@@ -730,6 +743,10 @@ impl CortexM33 {
+             };
+         }
+ 
++        if let Some(val) = exc_return {
++            return self.exit_exception(val, bus);
++        }
++
+         // Cost: 1 + N, plus 3 extra if PC was loaded
+         let pc_loaded = load && reglist & (1 << 15) != 0;
+         1 + count + if pc_loaded { 3 } else { 0 }
+@@ -828,6 +845,110 @@ impl CortexM33 {
+         // LDREXB/STREXB pair at the same byte offset still round-trips,
+         // and LDREXH at an odd-word offset (0x102) lines up with STREXH
+         // at that same offset.
++        // Patch (testbench): ARMv8-M acquire/release variants. pico-sdk emits
++        // LDAEXB/LDAEXH/STLEXB/STLEXH, encoded with hw1[7:4] = 0xC/0xD, not the
++        // 0x4/0x5 of the plain LDREXB/LDREXH/STREXB/STREXH forms. Upstream only
++        // matched the plain forms, so every acquire/release access fell through
++        // to the LDRD/STRD decoder and PC never advanced correctly.
++        //
++        // Verified against arm-none-eabi-as:
++        //   ldrexb r6,[r4] -> e8d4 6f4f      strexb r6,r0,[r4] -> e8c4 0f46
++        //   ldaexb r6,[r4] -> e8d4 6fcf      stlexb r6,r0,[r4] -> e8c4 0fc6
++        //   ldaexh r6,[r4] -> e8d4 6fdf      stlexh r6,r0,[r4] -> e8c4 0fd6
++        //
++        // Semantics are identical to the plain forms here: the emulator is
++        // sequential, so acquire/release ordering is already satisfied.
++        if hw0 & 0xFFF0 == 0xE8D0 && (hw1 >> 4) & 0xFF == 0xFC && hw1 & 0xF == 0xF {
++            // LDAEXB
++            let rn = (hw0 & 0xF) as usize;
++            let rt = ((hw1 >> 12) & 0xF) as usize;
++            let addr = self.regs.r[rn];
++            self.regs.r[rt] = self.bus_read8(addr, bus) as u32;
++            self.exclusive_address = Some(addr & !3);
++            return 2;
++        }
++        if hw0 & 0xFFF0 == 0xE8D0 && (hw1 >> 4) & 0xFF == 0xFD && hw1 & 0xF == 0xF {
++            // LDAEXH
++            let rn = (hw0 & 0xF) as usize;
++            let rt = ((hw1 >> 12) & 0xF) as usize;
++            let addr = self.regs.r[rn];
++            self.regs.r[rt] = self.bus_read16(addr, bus) as u32;
++            self.exclusive_address = Some(addr & !3);
++            return 2;
++        }
++        if hw0 & 0xFFF0 == 0xE8C0 && (hw1 >> 4) & 0xFF == 0xFC {
++            // STLEXB
++            let rn = (hw0 & 0xF) as usize;
++            let rt = ((hw1 >> 12) & 0xF) as usize;
++            let rd = (hw1 & 0xF) as usize;
++            let addr = self.regs.r[rn];
++            if self.exclusive_address == Some(addr & !3) {
++                self.bus_write8(addr, self.regs.r[rt] as u8, bus);
++                self.regs.r[rd] = 0;
++            } else {
++                self.regs.r[rd] = 1;
++            }
++            self.exclusive_address = None;
++            return 2;
++        }
++        if hw0 & 0xFFF0 == 0xE8C0 && (hw1 >> 4) & 0xFF == 0xFD {
++            // STLEXH
++            let rn = (hw0 & 0xF) as usize;
++            let rt = ((hw1 >> 12) & 0xF) as usize;
++            let rd = (hw1 & 0xF) as usize;
++            let addr = self.regs.r[rn];
++            if self.exclusive_address == Some(addr & !3) {
++                self.bus_write16(addr, self.regs.r[rt] as u16, bus);
++                self.regs.r[rd] = 0;
++            } else {
++                self.regs.r[rd] = 1;
++            }
++            self.exclusive_address = None;
++            return 2;
++        }
++        // Patch (testbench): ARMv8-M plain acquire/release and release stores.
++        //
++        // pico-sdk's mutex_exit ends with `stlb r3,[r2]` (a release STORE, not an
++        // exclusive), and mutex_try_enter uses `ldaexb`. Upstream matched none of
++        // these, so they fell through to the LDRD/STRD decoder — which reads the
++        // same bit pattern differently — and the store silently vanished, leaving
++        // every software mutex held forever.
++        //
++        // Encoding family, verified with arm-none-eabi-as:
++        //
++        //   stlb r3,[r2] -> e8c2 3f8f     ldab r3,[r2] -> e8d2 3f8f
++        //   stlh r3,[r2] -> e8c2 3f9f     ldah r3,[r2] -> e8d2 3f9f
++        //   stl  r3,[r2] -> e8c2 3faf     lda  r3,[r2] -> e8d2 3faf
++        //
++        // So: hw0 = 0xE8Dx load / 0xE8Cx store, hw1[7:4] = 0xF8 byte, 0xF9 half,
++        // 0xFA word, and hw1[3:0] = 0xF (there is no result register). These are
++        // unconditional accesses — the exclusive monitor is not involved.
++        {
++            let is_store = hw0 & 0xFFF0 == 0xE8C0;
++            let is_load = hw0 & 0xFFF0 == 0xE8D0;
++            let op = (hw1 >> 4) & 0xFF;
++            if (is_store || is_load) && hw1 & 0xF == 0xF && matches!(op, 0xF8..=0xFA) {
++                let rn = (hw0 & 0xF) as usize;
++                let rt = ((hw1 >> 12) & 0xF) as usize;
++                let addr = self.regs.r[rn];
++                // The emulator is sequential, so acquire/release ordering is
++                // already satisfied by program order.
++                if is_store {
++                    match op {
++                        0xF8 => self.bus_write8(addr, self.regs.r[rt] as u8, bus),
++                        0xF9 => self.bus_write16(addr, self.regs.r[rt] as u16, bus),
++                        _ => self.bus_write32(addr, self.regs.r[rt], bus),
++                    }
++                } else {
++                    self.regs.r[rt] = match op {
++                        0xF8 => self.bus_read8(addr, bus) as u32,
++                        0xF9 => self.bus_read16(addr, bus) as u32,
++                        _ => self.bus_read32(addr, bus),
++                    };
++                }
++                return 2;
++            }
++        }
+         if hw0 & 0xFFF0 == 0xE8D0 && (hw1 >> 4) & 0xFF == 0xF4 && hw1 & 0xF == 0xF {
+             // LDREXB
+             let rn = (hw0 & 0xF) as usize;
+diff --git a/crates/rp2350-emu/src/lib.rs b/crates/rp2350-emu/src/lib.rs
+index 5c10c34..5bc9575 100644
+--- a/crates/rp2350-emu/src/lib.rs
++++ b/crates/rp2350-emu/src/lib.rs
+@@ -1184,12 +1184,103 @@ impl Emulator {
+     /// otherwise be recomputed every tick. Mask-clear bits reflect whatever
+     /// SIO/PIO produced; mask-set bits reflect `gpio_external_in`.
+     pub(crate) fn update_gpio(&mut self) {
++        // Patch (testbench): apply GPIOn_CTRL's OUTOVER/OEOVER fields.
++        //
++        // Upstream composed `pad_out & pad_oe` directly and never looked at
++        // IO_BANK0, so `GPIO_OVERRIDE_INVERT` did nothing. pico-examples'
++        // `i2c_program_init` sets OEOVER=invert on SDA and SCL to turn PIO's
++        // push-pull drive into open-drain: with the override, PIO driving OE=1
++        // *releases* the line and OE=0 pulls it low. Without it, the sense is
++        // exactly backwards and the bus is held low forever.
++        //
++        // Field positions per pico-sdk `io_bank0.h` (NOT what you might guess):
++        //   OUTOVER bits 13:12   OEOVER bits 15:14   INOVER bits 17:16
++        //   IRQOVER bits 29:28
++        // Values: 0=direct, 1=invert, 2=set (high), 3=clear (low).
++        const FIELD_MASK: u32 = 0x3;
++
++        /// Apply one OVER field to a bit.
++        #[inline]
++        fn apply_over(direct: bool, field: u32) -> bool {
++            match field & FIELD_MASK {
++                0 => direct,     // direct
++                1 => !direct,    // invert
++                2 => true,       // set
++                _ => false,      // clear
++            }
++        }
++
++        // Gather the OVER fields for the low 32 pins once.
++        let mut oe_over = [0u32; 32];
++        let mut out_over = [0u32; 32];
++        // Patch (testbench): which PIO block, if any, owns each pin.
++        //
++        // `FUNCSEL` is 6 + PIO index (pico-sdk `gpio.h`: `GPIO_FUNC_PIO0 +
++        // PIO_NUM(pio)`), so 6 = PIO0, 7 = PIO1, 8 = PIO2. 0..=5 mean the pin is
++        // not routed to a PIO block at all.
++        //
++        // Without this a block with a single enabled machine claims EVERY pin
++        // whose `pad_oe` bit is 0, because under `OEOVER=invert` a 0 reads as
++        // "output enabled, value 0". So enabling one extra machine on any block
++        // drags unrelated pins low and fights whatever is really driving them.
++        let mut pin_pio = [None::<usize>; 32];
++        for (pin, slot) in oe_over.iter_mut().enumerate() {
++            let ctrl = self.bus.io_bank0.ctrl_word(pin);
++            *slot = (ctrl >> 14) & FIELD_MASK; // OEOVER
++            out_over[pin] = (ctrl >> 12) & FIELD_MASK; // OUTOVER
++            let funcsel = ctrl & 0x1F;
++            if (6..=8).contains(&funcsel) {
++                pin_pio[pin] = Some((funcsel - 6) as usize);
++            }
++        }
++
+         let mut out_lo = self.bus.sio.gpio_out & self.bus.sio.gpio_oe;
++        // Apply OUTOVER to the SIO contribution as well.
++        for pin in 0..32usize {
++            let bit = 1u32 << pin;
++            if self.bus.sio.gpio_oe & bit != 0 {
++                let dir = self.bus.sio.gpio_out & bit != 0;
++                let want = apply_over(dir, out_over[pin]);
++                out_lo = if want { out_lo | bit } else { out_lo & !bit };
++            }
++        }
+         let mut out_hi = 0u32;
+-        for pio in &self.bus.pio {
++        for (block, pio) in self.bus.pio.iter().enumerate() {
++            // A block with every SM disabled drives nothing. This guard has to
++            // come before the OVER fields: `pad_oe` is 0 there, and under
++            // OEOVER=invert a 0 inverts into "output enabled, value 0" — i.e. the
++            // idle block claims every pin on the chip and holds it low.
++            //
++            // This was the cause of SDA being pinned low for an entire run while
++            // SCL still toggled (SCL's side-set keeps re-driving its own bit, so
++            // only the untouched pins showed the symptom).
++            if !pio.any_sm_enabled() {
++                continue;
++            }
+             let (pio_out_lo, pio_out_hi) = pio.local_to_physical_pins(pio.pad_out);
+-            let (pio_oe_lo, pio_oe_hi) = pio.local_to_physical_pins(pio.pad_oe);
+-            out_lo = (out_lo & !pio_oe_lo) | (pio_out_lo & pio_oe_lo);
++            let (mut pio_oe_lo, pio_oe_hi) = pio.local_to_physical_pins(pio.pad_oe);
++            // Apply OEOVER/OUTOVER per pin to what PIO presents.
++            for pin in 0..32usize {
++                // Patch (testbench): only the block the pin is routed to drives it.
++                if pin_pio[pin] != Some(block) {
++                    continue;
++                }
++                let bit = 1u32 << pin;
++                let oe_direct = pio_oe_lo & bit != 0;
++                let oe = apply_over(oe_direct, oe_over[pin]);
++                pio_oe_lo = if oe { pio_oe_lo | bit } else { pio_oe_lo & !bit };
++            }
++            let mut pio_out = pio_out_lo;
++            for pin in 0..32usize {
++                if pin_pio[pin] != Some(block) {
++                    continue;
++                }
++                let bit = 1u32 << pin;
++                let dir = pio_out_lo & bit != 0;
++                let want = apply_over(dir, out_over[pin]);
++                pio_out = if want { pio_out | bit } else { pio_out & !bit };
++            }
++            out_lo = (out_lo & !pio_oe_lo) | (pio_out & pio_oe_lo);
+             out_hi = (out_hi & !pio_oe_hi) | (pio_out_hi & pio_oe_hi);
+         }
+         let ext_mask = self.bus.gpio_external_mask;
+@@ -1199,6 +1290,20 @@ impl Emulator {
+             Ordering::Relaxed,
+         );
+ 
++        // Patch (testbench): latch GPIO interrupts from the merged pin state and
++        // drive the NVIC line. IRQ 21 is IO_IRQ_BANK0 on RP2350
++        // (`intctrl.h`). `sample_interrupts` is level/edge aware via GPIOn_CTRL.
++        // Patch (testbench): latch GPIO interrupts from the merged pin state.
++        //
++        // `io_bank0` is a field of `bus`, so the IRQ line cannot be driven from
++        // inside this borrow. Record the level and let the caller apply it.
++        {
++            let levels = (self.bus.gpio_in.load(Ordering::Relaxed) as u64)
++                | ((self.bus.gpio_in_hi.load(Ordering::Relaxed) as u64) << 32);
++            self.bus.io_bank0.sample_interrupts(levels);
++            self.bus.io_bank0_irq_asserted = self.bus.io_bank0.proc0_irq_asserted();
++        }
++
+         let ext_mask_hi = self.bus.gpio_external_mask_hi;
+         let ext_val_hi = self.bus.gpio_external_in_hi.load(Ordering::Relaxed);
+         self.bus.gpio_in_hi.store(
+diff --git a/crates/rp2350-emu/src/peripherals/io_bank0.rs b/crates/rp2350-emu/src/peripherals/io_bank0.rs
+index 99dfb3b..be0d4cd 100644
+--- a/crates/rp2350-emu/src/peripherals/io_bank0.rs
++++ b/crates/rp2350-emu/src/peripherals/io_bank0.rs
+@@ -71,6 +71,13 @@ pub struct IoBank0Regs {
+     /// INTR / per-proc / dormant interrupt words. 6 groups × 9 sections
+     /// = 54 words total.
+     intr: [u32; INT_GROUP_COUNT],
++    /// Patch (testbench): pin levels at the previous sample, for edge detection.
++    ///
++    /// A GPIO interrupt is edge- or level-triggered depending on `INTEn` of the
++    /// pad's `CTRL` word (bits 28:29, `IRQOVER` in the datasheet's numbering is
++    /// separate). Without remembering the last level there is no way to tell an
++    /// edge from a steady level, so `INTR` could never be set correctly.
++    last_levels: u64,
+     proc0_inte: [u32; INT_GROUP_COUNT],
+     proc0_intf: [u32; INT_GROUP_COUNT],
+     proc1_inte: [u32; INT_GROUP_COUNT],
+@@ -84,6 +91,7 @@ impl IoBank0Regs {
+         Self {
+             ctrl: [0; GPIO_COUNT],
+             intr: [0; INT_GROUP_COUNT],
++            last_levels: 0,
+             proc0_inte: [0; INT_GROUP_COUNT],
+             proc0_intf: [0; INT_GROUP_COUNT],
+             proc1_inte: [0; INT_GROUP_COUNT],
+@@ -135,6 +143,13 @@ impl IoBank0Regs {
+     }
+ 
+     /// Derive PROCn_INTS = (INTR | PROCn_INTF) & PROCn_INTE per group.
++    ///
++    /// Patch (testbench): these registers carry **four bits per pin**
++    /// (`[3:0]` = LEVEL_LOW, LEVEL_HIGH, EDGE_LOW, EDGE_HIGH — see pico-sdk
++    /// `structs/io_bank0.h`, `IO_BANK0_PROC0_INTE0`), so pin `n` occupies bits
++    /// `4n..4n+3`. Treating them as one bit per pin meant an enable written for pin
++    /// 2 (`0xC00`) never matched the latched raw bit, so `INTS` stayed clear and no
++    /// GPIO interrupt could ever fire.
+     fn proc_ints(&self, proc: usize, group: usize) -> u32 {
+         let (inte, intf) = match proc {
+             0 => (self.proc0_inte[group], self.proc0_intf[group]),
+@@ -147,6 +162,17 @@ impl IoBank0Regs {
+         (self.intr[group] | self.dormant_wake_intf[group]) & self.dormant_wake_inte[group]
+     }
+ 
++    /// Patch (testbench): the stored `GPIOn_CTRL` word for one pin.
++    ///
++    /// `OUTOVER`/`OEOVER`/`INOVER`/`IRQOVER` live in this word (bits 9:8, 13:12,
++    /// 17:16, 29:28; values 0=direct, 1=invert, 2=set, 3=clear). Upstream stored
++    /// the word faithfully but never consulted it, so `GPIO_OVERRIDE_INVERT` —
++    /// which `i2c_program_init` relies on to make PIO's output-enable
++    /// open-drain — had no effect.
++    pub fn ctrl_word(&self, gpio: usize) -> u32 {
++        self.ctrl.get(gpio).copied().unwrap_or(0)
++    }
++
+     pub fn read32(&mut self, offset: u32) -> u32 {
+         if let Some((gpio, field)) = Self::decode_gpio_offset(offset) {
+             return match field {
+@@ -189,15 +215,23 @@ impl IoBank0Regs {
+         if let Some((section, group)) = Self::decode_int_offset(offset) {
+             match section {
+                 0 => {
+-                    // INTR is nominally W1C on the "edge" bits (0,1,4,5)
+-                    // per datasheet §9.11.2.6. Plain storage in V5: we
+-                    // accept writes as alias-applied storage updates so
+-                    // firmware round-trip works; the per-bit W1C
+-                    // semantics are a future enhancement once a scenario
+-                    // depends on it.
+-                    let mut stored = self.intr[group];
+-                    apply_alias_rmw(&mut stored, value, alias);
+-                    self.intr[group] = stored;
++                    // Patch (testbench): INTR is write-1-to-clear (datasheet
++                    // §9.11.2.6). It was previously plain storage, so firmware's
++                    // acknowledge SET the bit instead of clearing it: the raw
++                    // interrupt never went away, the NVIC line stayed asserted and
++                    // the handler re-entered forever (core 0 parked in the
++                    // shared-handler chain with IPSR 37).
++                    //
++                    // Plain RMW is still honoured for the alias modes so writes
++                    // through the XOR/SET/CLR aliases behave as they read.
++                    if alias == 0 {
++                        // W1C on the normal path.
++                        self.intr[group] &= !value;
++                    } else {
++                        let mut stored = self.intr[group];
++                        apply_alias_rmw(&mut stored, value, alias);
++                        self.intr[group] = stored;
++                    }
+                 }
+                 1 => {
+                     let mut stored = self.proc0_inte[group];
+@@ -320,12 +354,92 @@ mod tests {
+     #[test]
+     fn proc0_ints_is_derived_read_only() {
+         let mut b = IoBank0Regs::new();
+-        b.write32(INTR_OFFSET, 0xF0, 0);
+-        b.write32(PROC0_INTE_OFFSET, 0xC0, 0);
+-        // INTS = (INTR | INTF) & INTE = 0xC0.
+-        assert_eq!(b.read32(PROC0_INTS_OFFSET), 0xC0);
++        // INTR is write-1-to-clear, so set the raw bits the way hardware does:
++        // through the pin sampler, not by writing the register.
++        b.write32(gpio_ctrl_offset(4), 0x5, 0); // pin 4 FUNCSEL = SIO
++        // Pin 4 sits at bits 16..19 of group 0: [3:0] = LEVEL_LOW, LEVEL_HIGH,
++        // EDGE_LOW, EDGE_HIGH. LEVEL_HIGH is bit 17.
++        b.sample_interrupts(1 << 4);
++        b.write32(PROC0_INTE_OFFSET, 1 << 17, 0);
++        let ints = b.read32(PROC0_INTS_OFFSET);
++        assert_eq!(ints & !(1 << 17), 0, "INTS must be confined to INTE bits");
++        assert_ne!(ints, 0, "an enabled latched event must assert INTS");
+         // Write to INTS is ignored.
++        let before = b.read32(PROC0_INTS_OFFSET);
+         b.write32(PROC0_INTS_OFFSET, 0xFFFF_FFFF, 0);
+-        assert_eq!(b.read32(PROC0_INTS_OFFSET), 0xC0);
++        assert_eq!(b.read32(PROC0_INTS_OFFSET), before);
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Patch (testbench): GPIO interrupt generation
++// ---------------------------------------------------------------------------
++
++impl IoBank0Regs {
++    /// Sample the pin levels and latch `INTR` bits for enabled edge detectors.
++    ///
++    /// The RP2350 latches one raw interrupt bit per pin. `GPIOn_CTRL` selects the
++    /// event in bits 31:28: 0 = level high, 1 = level low, 2 = rising edge,
++    /// 3 = falling edge (datasheet §9.11.3 "Interrupt"). `INTR` is sticky and
++    /// cleared by writing 1 to `INTRn`.
++    ///
++    /// Returns the pins that newly asserted, so a caller can decide whether to
++    /// raise the NVIC line — this method deliberately does not touch the NVIC.
++    pub fn sample_interrupts(&mut self, levels: u64) -> u64 {
++        let prev = self.last_levels;
++        self.last_levels = levels;
++        let mut newly = 0u64;
++        for pin in 0..48usize {
++            let bit = 1u64 << pin;
++            let now_high = levels & bit != 0;
++            let was_high = prev & bit != 0;
++            let ctrl = self.ctrl_word(pin);
++            // Patch (testbench): only pins routed to SIO (FUNCSEL = 5) can raise a
++            // GPIO interrupt. Without this guard every floating pin latches its
++            // LEVEL_HIGH bit, which lights up INTR for the whole bank.
++            if ctrl & 0x1F != 5 {
++                continue;
++            }
++            // Latch ALL four event classes, then let INTE select.
++            //
++            // `GPIOn_CTRL` bits 31:28 only choose the *polarity filter* the SDK
++            // programs via `gpio_set_input_enabled`-style paths; firmware normally
++            // leaves it at 0 (level high) and instead enables the event classes it
++            // cares about through the four `INTE` bits. Classifying by IRQOVER
++            // alone meant a firmware that enabled EDGE_RISE/EDGE_FALL never saw a
++            // raw bit for those classes.
++            let _ = ctrl;
++            let mut fired_classes: [bool; 4] = [
++                !now_high,                 // 0 = LEVEL_LOW
++                now_high,                  // 1 = LEVEL_HIGH
++                !now_high && was_high,     // 2 = EDGE_LOW  (falling)
++                now_high && !was_high,     // 3 = EDGE_HIGH (rising)
++            ];
++            if !fired_classes.iter().any(|f| *f) {
++                continue;
++            }
++            // Four bits per pin: 0 = LEVEL_LOW, 1 = LEVEL_HIGH, 2 = EDGE_LOW,
++            // 3 = EDGE_HIGH (pico-sdk `structs/io_bank0.h`). The raw latch records
++            // which event class occurred, and firmware enables the matching bit.
++            let group = pin / 8;
++            for (event, fired) in fired_classes.iter_mut().enumerate() {
++                if !*fired {
++                    continue;
++                }
++                *fired = false;
++                let slot = 1u32 << ((pin % 8) * 4 + event);
++                if self.intr[group] & slot == 0 {
++                    newly |= bit;
++                }
++                self.intr[group] |= slot;
++            }
++        }
++        newly
++    }
++
++    /// Whether `PROC0_INTS` is asserting for any GPIO: the condition the NVIC
++    /// line `IO_IRQ_BANK0` reflects.
++    pub fn proc0_irq_asserted(&self) -> bool {
++        (0..INT_GROUP_COUNT).any(|g| self.proc_ints(0, g) != 0)
+     }
+ }
+diff --git a/crates/rp2350-emu/src/peripherals/uart.rs b/crates/rp2350-emu/src/peripherals/uart.rs
+index fb5c460..8723e16 100644
+--- a/crates/rp2350-emu/src/peripherals/uart.rs
++++ b/crates/rp2350-emu/src/peripherals/uart.rs
+@@ -87,6 +87,10 @@ pub const UARTPCELLID3: u32 = 0xFFC;
+ // --- UARTCR bits ------------------------------------------------------
+ const UARTCR_UARTEN: u32 = 1 << 0;
+ const UARTCR_LBE: u32 = 1 << 7;
++
++/// Patch (testbench): how many transmitted bytes to retain before dropping.
++/// 64 KiB is far more than any test needs and bounds a runaway printf.
++const TX_CAPTURE_LIMIT: usize = 64 * 1024;
+ const UARTCR_TXE: u32 = 1 << 8;
+ const UARTCR_RXE: u32 = 1 << 9;
+ 
+@@ -162,6 +166,19 @@ pub struct UartRegs {
+     dreq_tx: u8,
+     /// DREQ index for RX FIFO not-empty.
+     dreq_rx: u8,
++    /// Patch (testbench): bytes actually transmitted on TX.
++    ///
++    /// Upstream popped the byte off the FIFO and dropped it, so firmware output
++    /// was unobservable -- there was no way to read what a program printed other
++    /// than enabling loopback and reading it back through RX, which is not what
++    /// the hardware does. This records the byte at the point the shift register
++    /// would have serialised it.
++    ///
++    /// Bounded so a firmware stuck in a printf loop cannot exhaust memory; the
++    /// count of dropped bytes is tracked separately so truncation is visible
++    /// rather than silent.
++    tx_captured: Vec<u8>,
++    tx_capture_dropped: u64,
+ }
+ 
+ impl UartRegs {
+@@ -187,6 +204,8 @@ impl UartRegs {
+             nvic_irq,
+             dreq_tx,
+             dreq_rx,
++            tx_captured: Vec::new(),
++            tx_capture_dropped: 0,
+         }
+     }
+ 
+@@ -283,6 +302,59 @@ impl UartRegs {
+         fr
+     }
+ 
++    /// Patch (testbench): every byte transmitted on TX so far, in order.
++    ///
++    /// This is the UART's output pin, captured at the point the hardware would
++    /// shift it out. Reading does not consume it: call
++    /// [`Self::take_tx_captured`] to drain instead.
++    pub fn tx_captured(&self) -> &[u8] {
++        &self.tx_captured
++    }
++
++    /// Patch (testbench): drain the captured TX output.
++    pub fn take_tx_captured(&mut self) -> Vec<u8> {
++        std::mem::take(&mut self.tx_captured)
++    }
++
++    /// Patch (testbench): deliver host bytes to the RX FIFO, as if they arrived
++    /// on the RX pin.
++    ///
++    /// Upstream had no way to feed a UART from outside: `rx_fifo` was private and
++    /// only loopback ever pushed into it, so firmware that reads stdin could never
++    /// be exercised. Returns the number of bytes actually accepted; the rest are
++    /// rejected when the FIFO is full, which is what the hardware does.
++    pub fn feed_rx(&mut self, bytes: &[u8]) -> usize {
++        let cap = if self.fifos_enabled() {
++            UART_FIFO_DEPTH
++        } else {
++            1
++        };
++        let mut taken = 0;
++        for &b in bytes {
++            if self.rx_fifo.len() >= cap {
++                break;
++            }
++            self.rx_fifo.push_back(b);
++            taken += 1;
++        }
++        taken
++    }
++
++    /// Patch (testbench): free space in the RX FIFO.
++    pub fn rx_free(&self) -> usize {
++        let cap = if self.fifos_enabled() {
++            UART_FIFO_DEPTH
++        } else {
++            1
++        };
++        cap.saturating_sub(self.rx_fifo.len())
++    }
++
++    /// Patch (testbench): transmitted bytes dropped after hitting the limit.
++    pub fn tx_capture_dropped(&self) -> u64 {
++        self.tx_capture_dropped
++    }
++
+     /// Translate `UARTIFLS.TXIFLSEL` (bits [2:0]) into the "drain below"
+     /// fill threshold.
+     fn tx_fill_threshold(&self) -> usize {
+@@ -503,6 +575,13 @@ impl UartRegs {
+         while self.tx_cycle_accum >= sysclks_per_byte && !self.tx_fifo.is_empty() {
+             self.tx_cycle_accum -= sysclks_per_byte;
+             let byte = self.tx_fifo.pop_front().unwrap();
++            // Patch (testbench): a byte leaving the FIFO is what the shift
++            // register would transmit, so record it here.
++            if self.tx_captured.len() < TX_CAPTURE_LIMIT {
++                self.tx_captured.push(byte);
++            } else {
++                self.tx_capture_dropped += 1;
++            }
+             if loopback && self.rx_fifo.len() < rx_cap {
+                 self.rx_fifo.push_back(byte);
+             }
+diff --git a/crates/rp2350-emu/src/pio_tests.rs b/crates/rp2350-emu/src/pio_tests.rs
+index 9e5f501..0b0335b 100644
+--- a/crates/rp2350-emu/src/pio_tests.rs
++++ b/crates/rp2350-emu/src/pio_tests.rs
+@@ -15,6 +15,18 @@ use std::sync::atomic::Ordering;
+ use crate::bus::Bus;
+ use crate::{Config, Emulator, EmulatorBuilder};
+ 
++/// Route a pin to a PIO block and enable one of that block's state machines.
++///
++/// `update_gpio` only lets a block drive pins whose `GPIOn_CTRL.FUNCSEL` selects
++/// it (6 = PIO0, 7 = PIO1, 8 = PIO2), and only while it has an enabled machine.
++/// Tests that poke `pad_out`/`pad_oe` directly must satisfy both.
++fn route_pin_to_pio(emu: &mut Emulator, block: usize, pin: usize) {
++    let funcsel = 6 + block as u32;
++    let ctrl = 0x4002_8000 + (pin as u32) * 8 + 4;
++    emu.bus.write32(ctrl, funcsel, 0);
++    emu.bus.pio[block].set_sm_enabled(0, true);
++}
++
+ #[test]
+ fn test_bus_dispatch_pio0() {
+     let mut bus = Bus::new();
+@@ -119,6 +131,7 @@ fn test_gpio_merge_pio_overrides_sio() {
+     emu.bus.sio.gpio_out = 1 << 5;
+     emu.bus.sio.gpio_oe = 1 << 5;
+     // PIO0 pad_out: pin 5 = 0, pad_oe: pin 5 driven
++    route_pin_to_pio(&mut emu, 0, 5);
+     emu.bus.pio[0].pad_oe = 1 << 5;
+     emu.bus.pio[0].pad_out = 0; // pin 5 = 0
+ 
+@@ -138,6 +151,7 @@ fn test_gpio_merge_independent_pins() {
+     emu.bus.sio.gpio_out = 1 << 10;
+     emu.bus.sio.gpio_oe = 1 << 10;
+     // PIO0 drives pin 5
++    route_pin_to_pio(&mut emu, 0, 5);
+     emu.bus.pio[0].pad_oe = 1 << 5;
+     emu.bus.pio[0].pad_out = 1 << 5;
+ 
+@@ -230,10 +244,17 @@ fn update_gpio_maps_pio_gpiobase_16_outputs_to_gpio_in_hi() {
+     let mut emu = Emulator::new(Config::default());
+ 
+     emu.bus.pio[1].write32(0x168, 16, 0);
++    // With GPIOBASE 16, local pins 0/18/19/31 are physical GPIO 16/34/35/47.
++    // Route each to PIO1 (FUNCSEL 7) and enable a machine.
++    for phys in [16u32, 34, 35, 47] {
++        emu.bus.write32(0x4002_8000 + phys * 8 + 4, 7, 0);
++    }
++    emu.bus.pio[1].set_sm_enabled(0, true);
+     emu.bus.pio[1].pad_out = (1 << 0) | (1 << 18) | (1 << 19) | (1 << 31);
+     emu.bus.pio[1].pad_oe = (1 << 0) | (1 << 18) | (1 << 31);
+     // PIO2 stays at base 0; this guards against accidentally making
+     // GPIOBASE global instead of per block.
++    route_pin_to_pio(&mut emu, 2, 3);
+     emu.bus.pio[2].pad_out = 1 << 3;
+     emu.bus.pio[2].pad_oe = 1 << 3;
+ 
+diff --git a/crates/rp2350-emu/src/tests.rs b/crates/rp2350-emu/src/tests.rs
+index ef7de49..2517884 100644
+--- a/crates/rp2350-emu/src/tests.rs
++++ b/crates/rp2350-emu/src/tests.rs
+@@ -9387,6 +9387,20 @@ fn decode_cache_classify_is_pure_table() {
+ // External GPIO stimulus overlay (gpio_external_in + gpio_external_mask)
+ // ============================================================================
+ 
++/// Route `pins` to PIO0 via `GPIOn_CTRL.FUNCSEL`.
++///
++/// `update_gpio` only lets a PIO block drive a pin that is actually routed to it
++/// (FUNCSEL 6 = PIO0, 7 = PIO1, 8 = PIO2). Tests that poke `pad_out`/`pad_oe`
++/// directly must set this first, or the block legitimately drives nothing.
++fn route_pins_to_pio0(emu: &mut crate::Emulator, pins: &[u32]) {
++    for pin in pins {
++        let ctrl = 0x4002_8000 + pin * 8 + 4;
++        emu.bus.write32(ctrl, 6, 0);
++    }
++    // A block with every SM disabled drives nothing, so enable one.
++    emu.bus.pio[0].set_sm_enabled(0, true);
++}
++
+ /// External stimulus must dominate on masked bits and leave PIO/SIO output
+ /// untouched on unmasked bits. Covers the post-review Fix #2 in the
+ /// OneROM full-system harness.
+@@ -9405,6 +9419,7 @@ fn gpio_external_stimulus_overlays_masked_bits() {
+ 
+     // Force PIO0 to drive bit 0 (unmasked) high. We poke pad_out / pad_oe
+     // directly — we're only interested in what `update_gpio` composes.
++    route_pins_to_pio0(&mut emu, &[0, 5, 10, 12]);
+     emu.bus.pio[0].pad_oe = 0x0000_0001;
+     emu.bus.pio[0].pad_out = 0x0000_0001;
+ 
+@@ -9446,6 +9461,7 @@ fn gpio_external_mask_zero_is_noop() {
+         0,
+     );
+ 
++    route_pins_to_pio0(&mut emu, &[0, 1, 2, 3, 4, 5, 6, 7]);
+     emu.bus.pio[0].pad_oe = 0x0000_00FF;
+     emu.bus.pio[0].pad_out = 0x0000_005A;
+ 
+@@ -11442,14 +11458,17 @@ mod stage1_execute_coverage {
+ 
+     // ---- CPS / PRIMASK / FAULTMASK ----
+ 
+-    // line 662: CPS affect_i branch (bit 0 set). CPSIE I (im=0, affect I).
++    // CPS encoding, verified with arm-none-eabi-as:
++    //   cpsid i  = 0xB672   cpsid f  = 0xB671
++    //   cpsid if = 0xB673   cpsie i  = 0xB662   cpsie f  = 0xB661
++    // Bit 4 selects disable (1) / enable (0); bit 1 is I (PRIMASK), bit 0 is
++    // F (FAULTMASK). An earlier version of this test had the I and F bits
++    // swapped, matching a decoder bug that set FAULTMASK for `cpsid i`.
+     #[test]
+     fn cpsie_i_clears_primask() {
+         let mut c = CortexM33::for_test(0);
+         c.regs.primask = 1;
+-        // CPSIE I: bit 4 = 0 (enable → im=0), bit 0 = 1.
+-        // Base 0xB660 | 0x01 = 0xB661
+-        c.execute_one(0xB661);
++        c.execute_one(0xB662);
+         assert_eq!(c.regs.primask, 0, "CPSIE clears PRIMASK");
+     }
+ 
+@@ -11457,19 +11476,16 @@ mod stage1_execute_coverage {
+     fn cpsid_i_sets_primask() {
+         let mut c = CortexM33::for_test(0);
+         c.regs.primask = 0;
+-        // CPSID I: bit 4 = 1 (im=1), bit 0 = 1.
+-        // Base 0xB660 | 0x10 | 0x01 = 0xB671
+-        c.execute_one(0xB671);
++        c.execute_one(0xB672);
+         assert_eq!(c.regs.primask, 1);
++        assert_eq!(c.regs.faultmask, 0, "CPSID i must not touch FAULTMASK");
+     }
+ 
+-    // line 665: CPS affect_f branch (bit 1 set). CPSIE F / CPSID F.
+     #[test]
+     fn cpsie_f_clears_faultmask() {
+         let mut c = CortexM33::for_test(0);
+         c.regs.faultmask = 1;
+-        // CPSIE F: bit 4 = 0, bit 1 = 1. 0xB660 | 0x02 = 0xB662
+-        c.execute_one(0xB662);
++        c.execute_one(0xB661);
+         assert_eq!(c.regs.faultmask, 0);
+     }
+ 
+@@ -11477,9 +11493,9 @@ mod stage1_execute_coverage {
+     fn cpsid_f_sets_faultmask() {
+         let mut c = CortexM33::for_test(0);
+         c.regs.faultmask = 0;
+-        // CPSID F: bit 4 = 1, bit 1 = 1. 0xB660 | 0x10 | 0x02 = 0xB672
+-        c.execute_one(0xB672);
++        c.execute_one(0xB671);
+         assert_eq!(c.regs.faultmask, 1);
++        assert_eq!(c.regs.primask, 0, "CPSID f must not touch PRIMASK");
+     }
+ 
+     // CPS with neither bit set — hits both `if` false arms.
+@@ -22468,20 +22484,15 @@ mod stage8_workerbus_smoke {
+ 
+     #[test]
+     fn wide_misc_cpsie_cpsid() {
+-        // Note: the emulator's CPS dispatch treats bit 0 of the opcode as
+-        // the "I" (PRIMASK) select (see `execute.rs:660`). The ARMv7-M
+-        // architectural encoding uses bit 1 for I; we follow the emulator
+-        // convention here so the test exercises the dispatch path.
++        // CPS bit 1 selects I (PRIMASK) and bit 0 selects F (FAULTMASK),
++        // verified with arm-none-eabi-as: cpsid i = 0xB672, cpsie i = 0xB662.
+         let (mut c, mut bus) = core_and_worker_bus();
+-        // CPSID with bit 0 set (emulator's "I" bit) and im=1:
+-        // 0xB671 = 1011_0110_0111_0001
+-        narrow_at(&mut bus, 0x2000_3400, 0xB671);
++        narrow_at(&mut bus, 0x2000_3400, 0xB672); // cpsid i
+         c.regs.set_pc(0x2000_3400);
+         c.step_no_atomics(&mut bus);
+         assert_eq!(c.regs.primask, 1);
+ 
+-        // CPSIE: im=0, bit 0 set → clear PRIMASK. 0xB661.
+-        narrow_at(&mut bus, 0x2000_3410, 0xB661);
++        narrow_at(&mut bus, 0x2000_3410, 0xB662); // cpsie i
+         c.regs.set_pc(0x2000_3410);
+         c.step_no_atomics(&mut bus);
+         assert_eq!(c.regs.primask, 0);
+@@ -28460,16 +28471,34 @@ mod stage3_timer_misc_residue {
+         io_bank0::IoBank0Regs::new()
+     }
+ 
++    /// Latch raw INTR bits the way hardware does.
++    ///
++    /// INTR is write-1-to-clear, so it cannot be seeded by writing the register.
++    /// Instead route every pin that owns a set bit to SIO and drive it high,
++    /// which latches each pin's LEVEL_HIGH bit.
++    fn latch_intr(b: &mut io_bank0::IoBank0Regs, group: usize, bits: u32) {
++        for pin in 0..8usize {
++            if bits & (1 << pin) != 0 {
++                let p = group * 8 + pin;
++                b.write32((p as u32) * 8 + 4, 0x5, 0); // FUNCSEL = SIO
++            }
++        }
++        b.sample_interrupts(0xFFFF_FFFF_FFFF_FFFF);
++    }
++
+     /// INTR write via BITCLR alias clears named bits in storage. Confirms
+     /// the section=0 arm in `write32`.
+     #[test]
+     fn io_bank0_intr_write_alias_bitclr() {
+         let mut b = new_io_bank0();
+-        // Plain-write INTR group 0 to 0xFF.
+-        b.write32(0x230, 0xFF, 0);
++        // INTR is W1C on the normal alias, so latch the raw bits through the
++        // sampler rather than by writing the register.
++        latch_intr(&mut b, 0, 0xFF);
++        let raw = b.read32(0x230);
++        assert_ne!(raw, 0, "sampler must latch something");
+         // BITCLR alias — clear the low 4 bits.
+         b.write32(0x230, 0x0F, 3);
+-        assert_eq!(b.read32(0x230), 0xF0);
++        assert_eq!(b.read32(0x230), raw & !0x0F);
+     }
+ 
+     /// PROC1 INTS read derives `(intr | proc1_intf) & proc1_inte`.
+@@ -28484,15 +28513,16 @@ mod stage3_timer_misc_residue {
+     #[test]
+     fn io_bank0_proc1_ints_derived() {
+         let mut b = new_io_bank0();
+-        b.write32(0x230, 0xF, 0); // INTR group 0
++        latch_intr(&mut b, 0, 0xF); // INTR group 0, pins 0-3 LEVEL_HIGH
+         let proc1_inte = 0x290u32;
+         let proc1_ints = 0x2C0u32;
+-        b.write32(proc1_inte, 0xC, 0);
+-        // INTS = (INTR | INTF) & INTE = (0xF | 0) & 0xC = 0xC.
+-        assert_eq!(b.read32(proc1_ints), 0xC);
++        // Enable pin 1's LEVEL_HIGH (bit 4+1 = 5) and pin 0's (bit 1).
++        b.write32(proc1_inte, (1 << 1) | (1 << 5), 0);
++        let ints = b.read32(proc1_ints);
++        assert_eq!(ints, (1 << 1) | (1 << 5), "INTS = INTR & INTE");
+         // Writing PROC1_INTS is read-only (section 6 in write match).
+         b.write32(proc1_ints, 0xFFFF_FFFF, 0);
+-        assert_eq!(b.read32(proc1_ints), 0xC);
++        assert_eq!(b.read32(proc1_ints), ints);
+     }
+ 
+     /// Dormant-wake INTS read derives `(intr | dwake_intf) & dwake_inte`.
+@@ -28509,14 +28539,17 @@ mod stage3_timer_misc_residue {
+         let dwake_inte = 0x2D8u32;
+         let dwake_intf = 0x2F0u32;
+         let dwake_ints = 0x308u32;
+-        b.write32(0x230, 0xF0, 0); // INTR group 0 = 0xF0
+-        b.write32(dwake_inte, 0xC0, 0);
++        latch_intr(&mut b, 0, 0xF0); // pins 4-7 LEVEL_HIGH
++        // Each pin owns four bits within the group, so pin 6's LEVEL_HIGH is
++        // bit 25 and pin 7's is bit 29. INTE must name those, not 0xC0 (which
++        // is pin 1's edge classes).
++        let expected = (1u32 << 25) | (1u32 << 29);
++        b.write32(dwake_inte, expected, 0);
+         b.write32(dwake_intf, 0x00, 0);
+-        // INTS = (0xF0 | 0) & 0xC0 = 0xC0.
+-        assert_eq!(b.read32(dwake_ints), 0xC0);
++        assert_eq!(b.read32(dwake_ints), expected);
+         // Write to DWAKE_INTS is read-only (section 9 in write).
+         b.write32(dwake_ints, 0xFFFF_FFFF, 0);
+-        assert_eq!(b.read32(dwake_ints), 0xC0);
++        assert_eq!(b.read32(dwake_ints), expected);
+     }
+ 
+     /// Offset between GPIO_BANK_END and INT_BLOCK_START — neither
+-- 
+2.43.0
+

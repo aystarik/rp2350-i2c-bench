@@ -283,3 +283,157 @@ mod tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// UF2 loading
+// ---------------------------------------------------------------------------
+
+/// A UF2 block, as the Pico SDK's `pico_add_extra_outputs` emits them.
+const UF2_MAGIC_START0: u32 = 0x0A32_4655;
+const UF2_MAGIC_START1: u32 = 0x9E5D_5157;
+const UF2_MAGIC_END: u32 = 0x0AB1_6F30;
+const UF2_BLOCK_SIZE: usize = 512;
+/// `UF2_FLAG_NOT_MAIN_FLASH`: the block carries metadata, not loadable data.
+///
+/// The Pico SDK emits one of these first, to declare the RP2350 family ID. Its
+/// payload is a family identifier and its address is `0x10FFFF00` — writing that
+/// as if it were code scribbles outside mapped memory.
+const UF2_FLAG_NOFLASH: u32 = 0x0000_0001;
+/// `UF2_FLAG_FAMILY_ID_PRESENT` is set on *every* block the SDK emits, so it
+/// cannot be used to identify metadata. Only `NOFLASH` marks a block as
+/// non-loadable, and a target address outside the addressable image is a second
+/// guard.
+fn uf2_is_metadata(flags: u32) -> bool {
+    flags & UF2_FLAG_NOFLASH != 0
+}
+
+/// Why a UF2 image could not be applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Uf2Error {
+    /// The image is not a whole number of 512-byte blocks.
+    Truncated { len: usize },
+    /// A block's magic numbers did not match; `index` is the block ordinal.
+    BadMagic { index: usize },
+    /// A block's payload length exceeded its 476-byte window.
+    BadLength { index: usize, len: u32 },
+    /// A block with the NOFLASH flag set carries no loadable data.
+    NoFlash,
+}
+
+impl std::fmt::Display for Uf2Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Uf2Error::Truncated { len } => {
+                write!(f, "UF2 image length {len} is not a multiple of 512")
+            }
+            Uf2Error::BadMagic { index } => write!(f, "UF2 block {index} has bad magic"),
+            Uf2Error::BadLength { index, len } => {
+                write!(f, "UF2 block {index} declares {len} payload bytes")
+            }
+            Uf2Error::NoFlash => write!(f, "UF2 image contains no flash blocks"),
+        }
+    }
+}
+
+impl std::error::Error for Uf2Error {}
+
+/// Whether a UF2 target address falls inside a region this bench can write.
+///
+/// XIP flash starts at `0x1000_0000`; SRAM at `0x2000_0000`. Anything else — in
+/// particular the `0x10FF_FF00` family-ID block — is metadata.
+fn loadable_address(addr: u32) -> bool {
+    (0x1000_0000..0x1200_0000).contains(&addr) || (0x2000_0000..0x2008_2000).contains(&addr)
+}
+
+fn u32_at(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+/// Parse a UF2 image into `(target address, payload)` runs.
+///
+/// A raw `.bin` cannot represent firmware whose `.data` section loads at a
+/// different address from where it is stored: `objcopy -O binary` produces one
+/// flat image and either pads or truncates. UF2 avoids the problem by carrying
+/// the target address in every block, which is why it is the format the SDK
+/// actually ships for flashing.
+///
+/// Load order is preserved so overlapping blocks behave as they would on a
+/// device.
+pub fn parse_uf2(image: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, Uf2Error> {
+    if !image.len().is_multiple_of(UF2_BLOCK_SIZE) {
+        return Err(Uf2Error::Truncated { len: image.len() });
+    }
+    let mut runs = Vec::new();
+    let mut saw_flash = false;
+    for (index, blk) in image.as_chunks::<UF2_BLOCK_SIZE>().0.iter().enumerate() {
+        if u32_at(blk, 0) != UF2_MAGIC_START0
+            || u32_at(blk, 4) != UF2_MAGIC_START1
+            || u32_at(blk, 508) != UF2_MAGIC_END
+        {
+            return Err(Uf2Error::BadMagic { index });
+        }
+        let flags = u32_at(blk, 8);
+        let target = u32_at(blk, 12);
+        let payload_len = u32_at(blk, 16) as usize;
+        if payload_len > 476 {
+            return Err(Uf2Error::BadLength {
+                index,
+                len: payload_len as u32,
+            });
+        }
+        // Skip metadata blocks, and anything whose address is not inside a
+        // region this bench can load (flash, or SRAM for a .data image).
+        if uf2_is_metadata(flags) || !loadable_address(target) {
+            continue;
+        }
+        saw_flash = true;
+        runs.push((target, blk[32..32 + payload_len].to_vec()));
+    }
+    if !saw_flash {
+        return Err(Uf2Error::NoFlash);
+    }
+    Ok(runs)
+}
+
+impl Board {
+    /// Load a UF2 image: every block is written to its own target address.
+    ///
+    /// Prefer this over [`Board::load_firmware`] for anything non-trivial. A raw
+    /// `.bin` silently loses `.data` when its load address differs from its
+    /// storage offset; the firmware then spins in the SDK's `data_cpy` loop
+    /// because the copy source reads past the end of the loaded image.
+    pub fn load_uf2(&mut self, image: &[u8]) -> Result<usize, Uf2Error> {
+        let runs = parse_uf2(image)?;
+        let mut bytes = 0usize;
+
+        // XIP flash is read-only through the data path, so it has to be written
+        // with `load_flash`, which takes a flat image at the flash base. SRAM
+        // (where a .data image loads) is writable normally. Build one contiguous
+        // flash image covering every flash run, then write SRAM runs directly.
+        let flash_base = 0x1000_0000u32;
+        let flash_end = runs
+            .iter()
+            .filter(|(a, _)| (0x1000_0000..0x1200_0000).contains(a))
+            .map(|(a, p)| a + p.len() as u32)
+            .max();
+        if let Some(end) = flash_end {
+            let mut image = vec![0xFFu8; (end - flash_base) as usize];
+            for (addr, payload) in &runs {
+                if (0x1000_0000..0x1200_0000).contains(addr) {
+                    let off = (addr - flash_base) as usize;
+                    image[off..off + payload.len()].copy_from_slice(payload);
+                }
+            }
+            self.emu.load_flash(&image);
+        }
+        for (addr, payload) in &runs {
+            if (0x2000_0000..0x2008_2000).contains(addr) {
+                for (i, b) in payload.iter().enumerate() {
+                    self.emu.bus.write8(addr + i as u32, *b, 0);
+                }
+            }
+            bytes += payload.len();
+        }
+        Ok(bytes)
+    }
+}

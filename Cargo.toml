@@ -9,7 +9,11 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.88"
 
 [workspace.dependencies]
-rp2350-emu = "0.2.6"
+# Patched from 0.2.6: see docs/synthetic-bootrom.md and third_party/vendor/PATCHES.md.
+# Upstream defects fixed locally: BOOTRAM at 0x400E_0000, and the ARMv8-M
+# acquire/release exclusives. See docs/vendored-rp2350-emu-patches.md.
+# Re-vendoring steps and verification are in that document.
+rp2350-emu = { git = "file:///home/aystarik/rp2350/third_party/fork", rev = "888c0ea772234d389ea7b6daf6d460418e0e4787" }
 
 # The emulator core is hot; build dependencies optimised even in dev/test so
 # PIO stepping is fast enough for whole-bus scenarios.

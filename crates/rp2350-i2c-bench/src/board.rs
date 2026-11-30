@@ -143,6 +143,12 @@ pub struct Board {
     pub faults: Vec<Option<crate::interaction::BusFault>>,
     /// Optional edge trace, sampled automatically every tick.
     pub trace: Option<crate::trace::Trace>,
+    /// OOB interrupt lines into the MCU, as `(gpio, asserted_low)` pairs.
+    ///
+    /// The PCA9698s drive these open-drain: asserted means the MCU pin reads
+    /// LOW. They are outside the I2C bus model, so `tick` compiles them into
+    /// `gpio_external_*` alongside the bus pads.
+    pub oob_irq_lines: Vec<(u8, bool)>,
 }
 
 impl Board {
@@ -151,6 +157,11 @@ impl Board {
     /// Bus `n` uses pins `BASE + 2n` (SDA) and `BASE + 2n + 1` (SCL), so SCL is
     /// always SDA+1 as [`I2cMaster`] requires.
     pub const PIN_BASE: u8 = 4;
+
+    /// PCA9698 `INT0_N` — active low, fed by the expanders on OOB bus 8.
+    pub const OOB_INT0_PIN: u8 = 24;
+    /// PCA9698 `INT1_N` — active low, fed by the expanders on OOB bus 9.
+    pub const OOB_INT1_PIN: u8 = 25;
 
     /// Build an emulator preloaded with `sfp_buses` PIO SFP buses and `oob_buses`
     /// hardware-I2C stand-in buses.
@@ -172,6 +183,7 @@ impl Board {
             cycles: 0,
             faults: Vec::new(),
             trace: None,
+            oob_irq_lines: Vec::new(),
         };
 
         for n in 0..sfp_buses {
@@ -181,6 +193,11 @@ impl Board {
         for k in 0..oob_buses {
             board.add_oob_bus(oob_start + k);
         }
+        // Wire the PCA9698 INT lines into the MCU by default: the spec connects
+        // PCA9698_INT0_N/INT1_N to GPIOs, and firmware takes presence changes as
+        // interrupts. Leaving this empty made `push_oob_irqs` a no-op, so the MCU
+        // never saw the line and `oob_pending` was never set.
+        board.oob_irq_lines = vec![(Self::OOB_INT0_PIN, false), (Self::OOB_INT1_PIN, false)];
         board
     }
 
@@ -347,6 +364,47 @@ impl Board {
         self.transceiver_mut(bus_index, channel)?.as_cmis_mut()
     }
 
+    /// Compile the OOB interrupt lines into the MCU's GPIO inputs.
+    ///
+    /// The expanders' `INT` outputs are open-drain: when asserted the MCU pin is
+    /// pulled low, otherwise the external pull-up holds it high. These are not
+    /// part of any I2C bus, so they are injected directly into the pad model.
+    fn push_oob_irqs(&mut self) {
+        if self.oob_irq_lines.is_empty() {
+            return;
+        }
+        // Recompute from the models rather than trusting a cached flag: reading an
+        // input register clears the part's INT, so the line must be able to go
+        // away on its own.
+        // Line i is `INT(i)_N`, fed by the expanders on OOB bus `8 + i`. Each OOB
+        // bus hosts up to four expanders, so a line asserts if *any* of that bus's
+        // expanders is asserting.
+        let mut live = self.oob_irq_lines.clone();
+        for (i, (_, asserted)) in live.iter_mut().enumerate() {
+            let bus = 8 + i;
+            if let Some(bus_ref) = self.buses.get(bus) {
+                let mut any = false;
+                for k in 0..crate::board::EXPANDERS_PER_OOB_BUS {
+                    if let Some(e) = bus_ref.targets.device::<Pca9698>(k) {
+                        any |= e.int_asserted();
+                    }
+                }
+                *asserted = any;
+            }
+        }
+        for (gpio, asserted) in live {
+            let bit = 1u32 << gpio;
+            let prev_mask = self.emu.bus.gpio_external_mask;
+            let prev_val = self.emu.bus.gpio_external_in.load(std::sync::atomic::Ordering::Relaxed);
+            self.emu.bus.gpio_external_mask = prev_mask | bit;
+            let level = if asserted { 0 } else { bit };
+            self.emu
+                .bus
+                .gpio_external_in
+                .store((prev_val & !bit) | level, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Run one simulated cycle: emulator step, bus resolve, push back.
     pub fn tick(&mut self) {
         self.emu.step().expect("serial emulator step");
@@ -387,6 +445,7 @@ impl Board {
                 Self::apply_pad_fault(&mut self.emu, &b.wiring, fault);
             }
         }
+        self.push_oob_irqs();
         if self.trace.is_some() {
             let lv = self.levels_all();
             let cyc = self.cycles;
@@ -633,5 +692,102 @@ mod tests {
                 "bus {i} must idle high, got {lv:?}"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cages: one physical module, two views
+// ---------------------------------------------------------------------------
+
+/// A physical transceiver cage.
+///
+/// This is the single owner of "is a module inserted". A cage appears to the
+/// firmware through two independent paths, and they must never disagree:
+///
+/// * **In-band** — the management interface at `0x50` behind the mux/gate, which
+///   only answers when a module is present.
+/// * **Out-of-band** — the PCA9698 `ModPrsL` line, active low, which the expander
+///   exposes on its input port.
+///
+/// Modelling presence in both places independently was the original mistake: the
+/// transceiver had a `present` flag and the expander had a separate `ModPrsL` bit,
+/// so a test could insert a module in one view and leave the other saying the cage
+/// was empty. Everything now goes through [`Board::set_cage_inserted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CageId {
+    /// Bus the cage's management interface sits on (0..8 for the SFP buses).
+    pub bus: usize,
+    /// Mux channel on that bus (0..7).
+    pub channel: usize,
+}
+
+impl Board {
+    /// Insert or remove the module in `cage`, updating every view at once.
+    ///
+    /// Effects, in the order the hardware produces them:
+    ///
+    /// 1. The management interface stops/starts answering (the gate is what makes
+    ///    an empty cage invisible to a probe).
+    /// 2. `ModPrsL` asserts on the expander that owns that cage's port, which
+    ///    pulls the expander's open-drain `INT` low.
+    ///
+    /// The `INT` line is recomputed from the models on every tick, so the MCU sees
+    /// the edge without the caller poking GPIO.
+    pub fn set_cage_inserted(&mut self, cage: CageId, inserted: bool) -> bool {
+        let tree = match self.trees.get(cage.bus) {
+            Some(t) => *t,
+            None => return false,
+        };
+        // In-band view: the transceiver only answers when present.
+        let slot = tree.gate_slot + cage.channel;
+        let mut found = false;
+        if let Some(gate) = self.buses[cage.bus]
+            .targets
+            .device_mut::<ChannelGate<Transceiver>>(slot)
+        {
+            gate.inner_mut().set_present(inserted);
+            found = true;
+        }
+        // Out-of-band view: the expander's ModPrsL for the same cage.
+        let oob_bus = self.oob_bus_for(cage.bus);
+        if let Some(bus) = oob_bus {
+            let expander = Self::expander_for_cage(cage.bus, cage.channel);
+            let local = Self::cage_index_on_expander(cage.bus, cage.channel);
+            if let Some(exp) = self.buses[bus]
+                .targets
+                .device_mut::<Pca9698>(expander)
+            {
+                exp.set_cage_present(local, inserted);
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// Which OOB bus (8 or 9) carries the expander that owns `bus`'s cages.
+    ///
+    /// The spec puts four expanders per hardware-I2C controller and 32 cages per
+    /// controller, so buses 0-3 report through the first controller and 4-7
+    /// through the second.
+    pub fn oob_bus_for(&self, bus: usize) -> Option<usize> {
+        if self.buses.len() <= 8 {
+            return None;
+        }
+        Some(8 + bus / 4)
+    }
+
+    /// Expander ordinal (0..3) within its OOB bus that owns `bus`'s cages.
+    fn expander_for_cage(bus: usize, _channel: usize) -> usize {
+        bus % 4
+    }
+
+    /// Cage index within its owning expander.
+    ///
+    /// Spec rev 1.3 §4: each PCA9698 is assigned 1-to-1 with an 8-port group, so
+    /// an expander covers eight cages and the index is just the mux channel. The
+    /// previous version folded the bus in (`(bus % 4) * 8 + channel`), which
+    /// pushed indices to 24..31 — onto banks 2-4, which are outputs.
+    fn cage_index_on_expander(_bus: usize, channel: usize) -> usize {
+        channel
     }
 }

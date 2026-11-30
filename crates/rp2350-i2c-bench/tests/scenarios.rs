@@ -4,7 +4,7 @@
 //! as usage examples for anyone adding cases.
 
 use rp2350_i2c_bench::board::{
-    plan_pio_assignments, standard_board, MUX_ADDRESS, SFP_ADDRESS,
+    plan_pio_assignments, standard_board, CageId, MUX_ADDRESS, SFP_ADDRESS,
 };
 use rp2350_i2c_bench::bus::Levels;
 use rp2350_i2c_bench::device::{Address, BusEvent};
@@ -813,4 +813,138 @@ fn cmis_data_path_init_with_stretch_completes() {
         );
     }
     assert!(total_holds >= 2, "the module did hold during bring-up");
+}
+
+// ---------------------------------------------------------------------------
+// Cages: one module, two independent views that must never disagree
+// ---------------------------------------------------------------------------
+
+/// Inserting a module moves both the in-band and the out-of-band view.
+///
+/// A cage is one physical thing that the firmware can observe two ways:
+///
+/// * the management interface at `0x50` behind the mux, which only answers when a
+///   module is present, and
+/// * the PCA9698 `ModPrsL` line, which the expander folds into its open-drain
+///   `INT`.
+///
+/// These were previously modelled as two unrelated flags, so a test could insert a
+/// module in one view and leave the other claiming the cage was empty — which is
+/// not a state any real chassis can be in.
+#[test]
+fn inserting_a_module_updates_both_views() {
+    use rp2350_i2c_bench::board::CageId;
+    use rp2350_i2c_bench::devices::Pca9698;
+
+    let mut board = standard_board();
+    let cage = CageId { bus: 0, channel: 3 };
+    let oob_bus = board.oob_bus_for(0).expect("bus 0 has an OOB expander");
+
+    let mod_prs = |b: &rp2350_i2c_bench::board::Board| {
+        b.buses[oob_bus]
+            .targets
+            .device::<Pca9698>(0)
+            .expect("expander 0")
+            .pin_levels(0)
+    };
+
+    // Empty cage: nothing answers in-band, and ModPrsL reads high (absent).
+    assert!(board.set_cage_inserted(cage, false));
+    assert_eq!(
+        rp2350_i2c_bench::transport::read_cmis_lower(&mut board, 0, 0, 0x70, 3, 0),
+        None,
+        "an empty cage must not answer at 0x50"
+    );
+    assert_eq!(mod_prs(&board), 0xFF, "ModPrsL should be high when empty");
+
+    // Inserted: the same call makes the module answer *and* grounds ModPrsL.
+    assert!(board.set_cage_inserted(cage, true));
+    assert_eq!(
+        rp2350_i2c_bench::transport::read_cmis_lower(&mut board, 0, 0, 0x70, 3, 0),
+        Some(0x18),
+        "an inserted module must answer with its SFF-8024 identifier"
+    );
+    assert_eq!(
+        mod_prs(&board),
+        0xF7,
+        "ModPrsL bit 3 must be low (cage 3 present) when inserted"
+    );
+
+    // Removed again: both views revert together.
+    assert!(board.set_cage_inserted(cage, false));
+    assert_eq!(rp2350_i2c_bench::transport::read_cmis_lower(&mut board, 0, 0, 0x70, 3, 0), None);
+    assert_eq!(mod_prs(&board), 0xFF);
+}
+
+/// All 64 cages must map to 64 distinct `ModPrsL` lines, and inserting every one
+/// of them must ground all eight expanders' presence banks.
+///
+/// Regression: `set_cage_present` computed `port = MOD_PRS_L + (cage % 32) / 8`,
+/// which spread a group of cages across banks 0-3. Bank 0 is `ModPrsL` and bank 1
+/// is `IntL` — both inputs — but banks 2-4 are `ResetL`/`LPMode`/`ModSelL`, which
+/// are outputs, and `pin_levels` masks inputs through the direction config. So
+/// every cage landing on banks 2-4 read as permanently absent. With the old
+/// mapping only 16 of 64 cages were observable at all, and the spec (rev 1.3 §4)
+/// assigns each expander 1-to-1 with a single 8-port group: presence is always
+/// bank 0.
+#[test]
+fn all_64_cages_map_to_distinct_presence_lines() {
+    fn presence(board: &rp2350_i2c_bench::board::Board, oob: usize, k: usize) -> u8 {
+        board.buses[oob]
+            .targets
+            .device::<Pca9698>(k)
+            .expect("expander")
+            .pin_levels(0)
+    }
+
+    // Empty chassis: every line pulled high.
+    let empty = standard_board();
+    for oob in [8usize, 9] {
+        for k in 0..4 {
+            assert_eq!(presence(&empty, oob, k), 0xFF, "oob{oob} exp{k} must idle high");
+        }
+    }
+
+    // Each cage alone lights exactly one line, and no two cages share one.
+    let mut seen = std::collections::BTreeMap::new();
+    for bus in 0..8usize {
+        for channel in 0..8usize {
+            let mut board = standard_board();
+            assert!(board.set_cage_inserted(CageId { bus, channel }, true));
+            let mut hit = Vec::new();
+            for oob in [8usize, 9] {
+                for k in 0..4 {
+                    let v = presence(&board, oob, k);
+                    for bit in 0..8u8 {
+                        if v & (1 << bit) == 0 {
+                            hit.push((oob, k, bit));
+                        }
+                    }
+                }
+            }
+            assert_eq!(hit.len(), 1, "bus {bus} ch {channel} lit {hit:?}, expected exactly one");
+            assert!(
+                seen.insert(hit[0], (bus, channel)).is_none(),
+                "bus {bus} ch {channel} collides with {:?} at {:?}",
+                seen.get(&hit[0]),
+                hit[0]
+            );
+        }
+    }
+    assert_eq!(seen.len(), 64, "64 cages must occupy 64 distinct lines");
+
+    // Everything inserted: all presence banks grounded, IntL untouched.
+    let mut full = standard_board();
+    for bus in 0..8usize {
+        for channel in 0..8usize {
+            assert!(full.set_cage_inserted(CageId { bus, channel }, true));
+        }
+    }
+    for oob in [8usize, 9] {
+        for k in 0..4 {
+            let e = full.buses[oob].targets.device::<Pca9698>(k).expect("expander");
+            assert_eq!(e.pin_levels(0), 0x00, "oob{oob} exp{k} ModPrsL must be fully grounded");
+            assert_eq!(e.pin_levels(1), 0xFF, "oob{oob} exp{k} IntL must not be touched");
+        }
+    }
 }
