@@ -160,7 +160,10 @@ static void build(uint16_t *b, uint16_t *n, uint16_t *rx_want,
     if (job->kind == JOB_MUX_SELECT) {
         sc_start(b, n);
         sc(b, n, W_ADDR_W(MUX_ADDR));
-        sc(b, n, W_DATA_FINAL(1u << job->mux));
+        // FINAL marks the end of the transfer for the PIO; NAK would tell the
+        // target to stop accepting, which is wrong for a write. The mux must ACK
+        // the control byte for the channel to close.
+        sc(b, n, W_DATA(1u << job->mux) | W_FINAL);
         sc_stop(b, n);
         return;
     }
@@ -185,7 +188,8 @@ static void build(uint16_t *b, uint16_t *n, uint16_t *rx_want,
         // connected and every other cage reading the wrong module.
         sc_start(b, n);
         sc(b, n, W_ADDR_W(MUX_ADDR));
-        sc(b, n, W_DATA_FINAL(1u << job->mux));
+        // Same as the mux-select job above: ACK, not NAK, on a written byte.
+        sc(b, n, W_DATA(1u << job->mux) | W_FINAL);
         sc_stop(b, n);
 
         // Point the address pointer at the page window, then read 128 bytes.
