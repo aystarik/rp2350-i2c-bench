@@ -63,15 +63,23 @@ typedef struct {
     bool busy;
     bool ok;
 
-    /* Current transaction. */
-    uint16_t script[SCHED_SCRIPT_MAX];
-    uint16_t script_len;
-    uint16_t script_at;
+    /* Two scripts per job, each a complete transaction ending in STOP.
+     *
+     * AUTOPUSH is off for phase 0 and on for phase 1. A transaction boundary is the
+     * only safe place to change it: the SM returns to entry_point after STOP, so
+     * there is no word in flight whose sampled bits could land in the wrong phase.
+     */
+    uint16_t script[2][SCHED_SCRIPT_MAX];
+    uint16_t script_len[2];
+    uint16_t script_at[2];
+    uint8_t  phase;
     uint16_t rx_want;
     uint16_t rx_got;
-    uint16_t data_from;   /* script index where RX bytes become real page data */
-    uint8_t  rx_skip;     /* leading RX bytes to discard before page data */
-    uint8_t  rx_skipped;  /* diagnostic: how many were discarded */
+    /// Tracks whether AUTOPUSH is currently enabled, so it is written only on
+    /// change rather than every pass.
+    bool     push_on;
+    /// First RX word of a job has been examined, for the residual-pad check.
+    bool     pad_seen;
 
     /* Job progress. Kept across passes, since a job runs to completion before
      * priority is consulted again. */
@@ -85,10 +93,51 @@ typedef struct {
 void sched_init(bus_sched_t *s, PIO pio, uint sm);
 bool sched_push(bus_sched_t *s, uint8_t list, const sched_job_t *job);
 int  sched_pending(const bus_sched_t *s);
+
+/// Counters, readable from the bench.
+extern volatile uint32_t sched_pick_count;
+extern volatile uint32_t sched_done_count;
+extern volatile uint32_t sched_err_count;
 bool sched_idle(const bus_sched_t *s);
 
 /// Advance one bus by whatever it can do right now. Never blocks.
 void sched_step(bus_sched_t *s);
+
+/// TX-not-full: hand the state machine its next script word.
+///
+/// Separate from the RX path because they are separate interrupt sources -- bit 4
+/// of INTE is TX-not-full, bit 0 is RX-not-empty -- and because the two jobs are
+/// independent: refilling TX must not depend on having drained RX, or a full RX
+/// FIFO stalls the machine that TX is trying to feed.
+void sched_tx_isr(bus_sched_t *s);
+
+/// RX-not-empty: take every byte the state machine has pushed.
+void sched_rx_isr(bus_sched_t *s);
+
+/// Enable this SM's RX-not-empty and TX-not-full sources on `line` (0 or 1).
+///
+/// Both are hardware comparators inside the PIO block: RX-not-empty asserts when
+/// `in pins` has pushed a byte, TX-not-full when the FIFO has room. Neither needs
+/// an `irq` instruction in the program, which is the point -- the executor is
+/// woken by FIFO state rather than by comparing its own idea of progress against
+/// the state machine's.
+void sched_irq_enable(bus_sched_t *s, uint line);
+
+/// TX-not-full only, armed for the lifetime of one transfer.
+void sched_irq_tx_enable(bus_sched_t *s);
+void sched_irq_tx_disable(bus_sched_t *s);
+
+/// Disable both sources again.
+void sched_irq_disable(bus_sched_t *s, uint line);
+
+/// Bit mask this SM contributes to a line's INTE for its two FIFO sources.
+uint32_t sched_irq_mask(const bus_sched_t *s);
+
+/// True when this SM has a byte waiting.
+bool sched_rx_ready(const bus_sched_t *s);
+
+/// True when this SM can accept another word.
+bool sched_tx_ready(const bus_sched_t *s);
 
 /// Where JOB_PAGE_READ data lands. The executor does not know the cache layout,
 /// so the caller supplies the buffer base; the job carries its own slot and page.

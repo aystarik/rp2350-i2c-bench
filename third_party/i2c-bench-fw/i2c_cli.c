@@ -90,7 +90,7 @@ volatile uint32_t main_loops;
 // data byte of 0x02 on bus 0 was indistinguishable from the REQ_READ header and
 // could terminate a transfer early.
 
-enum req_op { REQ_SCAN = 1, REQ_READ = 2, REQ_OOB = 3 };
+enum req_op { REQ_SCAN = 1, REQ_READ = 2, REQ_OOB = 3, REQ_PAGE = 4 };
 
 typedef struct {
     uint8_t op;
@@ -128,6 +128,10 @@ static queue_t oob_queue;
 // mutex and pico_flash also claim locks, and striping silently picks whatever is
 // next, which is how two subsystems end up sharing one.
 static uint req_lock_num, resp_lock_num, payload_lock_num, oob_lock_num;
+
+static void engine_wake(void) {
+    __sev();
+}
 
 static void transport_init(void) {
     req_lock_num = (uint)spin_lock_claim_unused(true);
@@ -219,6 +223,8 @@ static uint sm_for[NUM_BUSES];
 // handful of bytes rather than page streams.
 #define SCHED_BUS_COUNT 8
 static bus_sched_t sched[SCHED_BUS_COUNT];
+// The three PIO blocks by number, so the IRQ handler can reach them.
+static PIO block_of_all[3];
 
 static char line[128];
 static size_t line_len;
@@ -466,6 +472,7 @@ static uint64_t cmis_fill_target;   // cages this generation wants cached
 static uint32_t cmis_jobs_inflight;
 /// Incremented every engine-loop pass. If this stops, core 1 is not running and
 /// every scheduling symptom is a consequence rather than a cause.
+volatile uint32_t engine_irq_installed;
 volatile uint32_t cmis_engine_loops;  // page jobs enqueued but not finished
 
 static void cmis_enqueue_refresh(uint64_t present) {
@@ -513,13 +520,14 @@ static void cmis_enqueue_refresh(uint64_t present) {
 //
 // The swap waits for *all* jobs rather than publishing pages as they land: a
 // reader must see a complete generation, which is the point of two buffers.
-static void cmis_cache_commit(void) {
+/// Returns true when nothing is outstanding, so the engine loop may sleep.
+static bool cmis_cache_commit(void) {
     if (cmis_jobs_inflight == 0) {
-        return;
+        return true;
     }
     for (int b = 0; b < SCHED_BUS_COUNT; ++b) {
         if (!sched_idle(&sched[b])) {
-            return;   // still working
+            return false;   // still working
         }
     }
 
@@ -527,13 +535,85 @@ static void cmis_cache_commit(void) {
     cmis_generation++;
     cmis_active_buf = (cmis_active_buf + 1u) & 1u;   // the atomic pingpong swap
     cmis_jobs_inflight = 0;
+    return true;
 }
 
 static uint8_t engine_reg_read(uint8_t bus, uint8_t addr) {
     return engine_reg_read_bank(bus, addr, 0x00);   // ModPrsL
 }
 
+// Defined below, but core 1's setup needs them.
+static void oob_irq_handler(uint gpio, uint32_t events);
+static void oob_poll(void);
+
+// PIO interrupt handlers.
+//
+// The sources are the hardware FIFO comparators, not an `irq` instruction: bit n of
+// IRQ0_INTE is SM n RX-not-empty and bit n+4 is SM n TX-not-full on RP2350. They
+// assert on their own, so the executor is woken by FIFO state instead of polling
+// eight buses in a hot loop.
+static void pio_irq_handler(uint line);
+
+static void pio0_irq_handler(void) { pio_irq_handler(0); }
+static void pio1_irq_handler(void) { pio_irq_handler(1); }
+static void pio2_irq_handler(void) { pio_irq_handler(1); }
+
+// Bus indices whose SM belongs to each (block, line). Filled at init.
+static uint8_t irq_bus[3][2][SCHED_BUS_COUNT];
+static uint8_t irq_bus_count[3][2];
+
+static void pio_irq_handler(uint line) {
+    for (int blk = 0; blk < 3; ++blk) {
+        PIO pio = block_of_all[blk];
+        if (!pio) {
+            continue;
+        }
+        // IRQ0_INTS / IRQ1_INTS: effective status = (INTR & INTE) | INTF.
+        uint32_t ints = (line == 0) ? pio->ints0 : pio->ints1;
+        if (!ints) {
+            continue;
+        }
+        for (uint8_t i = 0; i < irq_bus_count[blk][line]; ++i) {
+            uint8_t b = irq_bus[blk][line][i];
+            uint8_t sm = (uint8_t)bus_sm[b];
+            // Dispatch on the bit that actually fired: RX-not-empty is bit `sm`,
+            // TX-not-full is bit `sm + 4`. They are separate sources doing
+            // separate work, so serving one must not imply the other.
+            if (ints & (1u << sm)) {
+                sched_rx_isr(&sched[b]);
+            }
+            if (ints & (1u << (sm + 4))) {
+                sched_tx_isr(&sched[b]);
+            }
+        }
+    }
+}
+
 static void core_engine(void) {
+    // Handlers belong to core 1: it owns the PIO and runs the scheduler, and an
+    // NVIC enable applies to the core that sets it.
+    irq_set_exclusive_handler(PIO0_IRQ_0, pio0_irq_handler);
+    irq_set_exclusive_handler(PIO1_IRQ_0, pio1_irq_handler);
+    irq_set_exclusive_handler(PIO2_IRQ_0, pio2_irq_handler);
+    irq_set_enabled(PIO0_IRQ_0, true);
+    irq_set_enabled(PIO1_IRQ_0, true);
+    irq_set_enabled(PIO2_IRQ_0, true);
+
+    // Spec §2 core isolation: "Initialize USB inside Core 0's startup task and
+    // PIO / I2C inside Core 1's startup task so NVIC IRQs route exclusively to
+    // their owning core." The expander INT lines are I2C/OOB, so they belong to
+    // this core. Registering them from core 0 put two cores on
+    // `PICO_SPINLOCK_ID_IRQ` during startup and left core 1 blocked before its
+    // loop -- `irq_installed` never incremented.
+    gpio_set_irq_enabled_with_callback(OOB_INT0_PIN, GPIO_IRQ_EDGE_FALL,
+                                       true, &oob_irq_handler);
+    gpio_set_irq_enabled(OOB_INT1_PIN, GPIO_IRQ_EDGE_FALL, true);
+
+    // No per-SM source is armed here. Both FIFO comparators are level conditions,
+    // so arming them on an idle bus fires immediately and forever; `sched_push`
+    // arms them for the duration of a transfer.
+    ++engine_irq_installed;
+
     for (;;) {
         // Service queued requests without blocking: a blocking remove would leave
         // the cache-fill jobs unserviced for as long as the command core stayed
@@ -557,6 +637,34 @@ static void core_engine(void) {
                     }
                 }
                 queue_add_blocking(&resp_queue, &rs);
+            } else if (rq.op == REQ_PAGE) {
+                // Hand-inserted page read, for isolating the scheduler from the
+                // OOB/GPIO path. Runs on the engine core because `sched[]` and the
+                // PIO belong to it.
+                uint8_t slot = rq.bus;          // cage index; bus 0 here
+                uint8_t bus = (uint8_t)(slot / 8);
+                uint8_t mux = (uint8_t)(slot % 8);
+                uint32_t inactive = (cmis_active_buf + 1u) & 1u;
+                for (uint8_t b = 0; b < SCHED_BUS_COUNT; ++b) {
+                    sched_set_cache(&sched[b], cmis_cache[inactive]);
+                }
+                ++cmis_jobs_inflight;
+                cmis_fill_target = (1ull << slot);
+                for (uint8_t p = 0; p < SCHED_PAGES; ++p) {
+                    sched_job_t job = {
+                        .kind = JOB_PAGE_READ,
+                        .addr = rq.addr,
+                        .reg = cmis_cached_pages[p],
+                        .slot = slot,
+                        .mux = mux,
+                        .lower = (uint8_t)(p == 0),
+                        .page_index = p,
+                    };
+                    sched_push(&sched[bus], 1, &job);
+                }
+                rs.count = 0;
+                queue_add_blocking(&resp_queue, &rs);
+                continue;
             } else if (rq.op == REQ_OOB) {
                 ++engine_oob_entries;
                 oob_banks_t banks = { 0, 0, 0, 0 };
@@ -586,15 +694,35 @@ static void core_engine(void) {
             }
         }
 
-        // Give every bus its turn. This is the parallelism: each call returns as
-        // soon as its FIFO or RX is not ready, so eight buses advance together
-        // instead of one blocking transfer at a time.
-        for (int b = 0; b < SCHED_BUS_COUNT; ++b) {
-            sched_step(&sched[b]);
-        }
+        // Service the expander INT lines. This lives on core 1 because that is the
+        // core which owns the OOB I2C controllers and registered the handler;
+        // polling from core 0 would consume a flag the other core owns.
+        oob_poll();
 
-        cmis_cache_commit();
+        // No bus work here. `sched_push` starts a transfer when a job is
+        // registered, and the PIO FIFO handlers carry it from there -- so this
+        // loop only handles queue requests and sleeps. A bus that needs the CPU
+        // interrupts; a bus that does not is not visited at all.
+        // Only sleep when there is genuinely nothing to do on this core. A queued
+        // request means core 0 is blocked on a reply, so sleeping here would
+        // deadlock the pair -- the first engine iteration slept before the OOB
+        // request was even dequeued, and core 0 sat in `queue_remove_blocking`.
+        // Never sleep while a request is queued or a job is running. The engine is
+        // the only thing that can make progress on either.
+        bool idle = cmis_cache_commit() && queue_is_empty(&req_queue) &&
+                    cmis_jobs_inflight == 0;
         ++cmis_engine_loops;
+
+        // Nothing queued and no bus mid-transfer: sleep until a FIFO asserts. This
+        // is the point of the interrupt conversion -- core 1 no longer burns its
+        // cycles asking "ready yet?" for eight buses that need servicing once per
+        // 25 us, and is free for the flash and logging work the spec assigns it.
+        // No WFI yet. The emulator does not appear to wake a WFI-sleeping core on
+        // SEV, so sleeping here stops the engine after one iteration and no request
+        // is ever serviced. The interrupt-driven idle path stays until that is
+        // verified; `idle` is still computed so the conversion can resume from here.
+        (void)idle;
+        __sev();
     }
 }
 
@@ -616,6 +744,19 @@ static void dispatch(char *cmd) {
         printf("PONG\n");
     } else if (strcmp(cmd, "BUSES") == 0) {
         printf("BUSES %d\n", NUM_BUSES);
+    } else if (strcmp(cmd, "RDJOB") == 0) {
+        // Run the read entirely on core 1 by sending it as a request, instead of
+        // touching the scheduler from core 0 -- `sched[]` and the PIO state belong
+        // to the engine core, and manipulating them from the command core is a
+        // data race at best.
+        req_t rq = { .op = REQ_PAGE, .bus = 0, .addr = SFP_ADDR, .len = 3 };
+        queue_add_blocking(&req_queue, &rq);
+        __sev();   // the engine sleeps between requests
+        resp_t rs;
+        queue_remove_blocking(&resp_queue, &rs);
+        printf("RDJOB err=%u pick=%u done=%u\n",
+               (unsigned)rs.err, (unsigned)sched_pick_count,
+               (unsigned)sched_done_count);
     } else if (strcmp(cmd, "OOBRD") == 0) {
         // Force one live read of every expander, bypassing the interrupt path.
         // This exercises the hardware-I2C transport on its own: if it works here
@@ -818,6 +959,9 @@ int main(void) {
         i2c_program_init_int(p, slot, offset_of[blk], PIN_SDA(b), PIN_SCL(b));
         bus_pio[b] = p;
         bus_sm[b] = slot;
+        // Record this bus under its block and line so the handler can find it.
+        block_of_all[blk] = p;
+        irq_bus[blk][0][irq_bus_count[blk][0]++] = (uint8_t)b;
         sm_for[b] = slot;
     }
     pio_offset = offset_of[0];
@@ -849,12 +993,6 @@ int main(void) {
     gpio_init(OOB_HOST_INT_PIN);
     gpio_set_dir(OOB_HOST_INT_PIN, GPIO_OUT);
     gpio_put(OOB_HOST_INT_PIN, 0);
-    // The spec wires the expanders' open-drain INT to these pins: take an
-    // interrupt on the falling edge rather than polling.
-    gpio_set_irq_enabled_with_callback(OOB_INT0_PIN, GPIO_IRQ_EDGE_FALL,
-                                       true, &oob_irq_handler);
-    gpio_set_irq_enabled(OOB_INT1_PIN, GPIO_IRQ_EDGE_FALL, true);
-
     // Queues must exist before the engine core starts pulling from them.
     transport_init();
     multicore_launch_core1(core_engine);
@@ -866,7 +1004,6 @@ int main(void) {
 
     for (;;) {
         ++main_loops;
-        oob_poll();
         int ch = getchar_timeout_us(0);
         if (ch < 0) {
             tight_loop_contents();

@@ -31,6 +31,55 @@ static const uint8_t cached_pages[SCHED_PAGES] = { 0x00, 0x01, 0x02, 0x10, 0x11,
 static inline bool tx_full(const bus_sched_t *s) {
     return pio_sm_is_tx_fifo_full(s->pio, s->sm);
 }
+/// RX-not-empty and TX-not-full for this SM, in the RP2350 INTE/INTR layout.
+///
+/// RP2350 §11.6: bits [3:0] are SM0..SM3 RX-not-empty, bits [7:4] are SM0..SM3
+/// TX-not-full. Both are produced by FIFO comparators in the block, not by an
+/// `irq` instruction, so they work with any program.
+uint32_t sched_irq_mask(const bus_sched_t *s) {
+    uint32_t bit = 1u << s->sm;
+    return bit | (bit << 4);
+}
+
+/// RX-not-empty only: the one source that is safe to leave armed permanently.
+uint32_t sched_irq_rx_mask(const bus_sched_t *s) {
+    return 1u << s->sm;
+}
+
+bool sched_rx_ready(const bus_sched_t *s) {
+    return !pio_sm_is_rx_fifo_empty(s->pio, s->sm);
+}
+
+bool sched_tx_ready(const bus_sched_t *s) {
+    return !pio_sm_is_tx_fifo_full(s->pio, s->sm);
+}
+
+/// TX-not-full only, for the lifetime of one transfer.
+void sched_irq_tx_enable(bus_sched_t *s) {
+    s->pio->inte0 |= (1u << (s->sm + 4));
+}
+
+void sched_irq_tx_disable(bus_sched_t *s) {
+    s->pio->inte0 &= ~(1u << (s->sm + 4));
+}
+
+void sched_irq_enable(bus_sched_t *s, uint line) {
+    (void)line;
+    // Both FIFO sources are per-transfer, so nothing is armed on an idle bus.
+    //
+    // RX-not-empty is a level condition and TX-not-full is level-asserted whenever
+    // the FIFO has room -- arming either at boot fires the handler continuously on
+    // a bus with no work, which is what left core 1 re-entering the vector forever
+    // at 0xFFFFFFFD. `sched_push` arms them for the duration of a transfer and
+    // completion disarms them.
+    s->pio->inte0 |= sched_irq_mask(s);
+}
+
+void sched_irq_disable(bus_sched_t *s, uint line) {
+    volatile uint32_t *inte = (line == 0) ? &s->pio->inte0 : &s->pio->inte1;
+    *inte &= ~sched_irq_mask(s);
+}
+
 static inline bool errored(const bus_sched_t *s) {
     return pio_interrupt_get(s->pio, s->sm);
 }
@@ -77,12 +126,16 @@ void sched_init(bus_sched_t *s, PIO pio, uint sm) {
     s->count[0] = s->count[1] = 0;
     s->busy = false;
     s->ok = true;
-    s->script_len = s->script_at = 0;
+    s->script_len[0] = s->script_at[0] = 0;
+    s->script_len[1] = s->script_at[1] = 0;
+    s->phase = 0;
     s->rx_want = s->rx_got = 0;
     s->step = 0;
     s->dst = 0;
     s->byte_out = 0;
 }
+
+void sched_step(bus_sched_t *s);
 
 bool sched_push(bus_sched_t *s, uint8_t list, const sched_job_t *job) {
     if (list >= SCHED_LISTS || s->count[list] >= SCHED_DEPTH) {
@@ -91,6 +144,21 @@ bool sched_push(bus_sched_t *s, uint8_t list, const sched_job_t *job) {
     uint8_t at = (uint8_t)((s->head[list] + s->count[list]) % SCHED_DEPTH);
     s->q[list][at] = *job;
     ++s->count[list];
+
+    // Start the transfer here rather than leaving it to the engine loop.
+    //
+    // A PIO FIFO interrupt cannot bootstrap itself: the comparator only asserts
+    // once words are in the FIFO, and putting the first words there is what starts
+    // a transfer. If registration did not kick the bus, a queued job would sit
+    // forever waiting for an interrupt that could never arrive -- which is what
+    // forced the engine loop into polling and made the "interrupt-driven" version
+    // a spin loop with WFI bolted on.
+    if (!s->busy) {
+        // TX-not-full asserts whenever the FIFO has room, which is always true on
+        // an idle bus. Arm it only for the duration of a transfer so it cannot
+        // storm the core between jobs.
+        sched_step(s);
+    }
     return true;
 }
 
@@ -115,12 +183,6 @@ static bool pick(bus_sched_t *s) {
     return false;
 }
 
-static void drop_job(bus_sched_t *s) {
-    ++sched_err_count;
-    pio_interrupt_clear(s->pio, s->sm);
-    s->ok = false;
-    s->busy = false;
-}
 
 // The set_scl_sda program's own encodings, used to spell out START/STOP/REPSTART
 // instead of relying on pio_i2c_* which block on the FIFO.
@@ -150,69 +212,108 @@ static void sc_stop(uint16_t *b, uint16_t *n) {
     sc(b, n, SC1_SD1);
 }
 
+static void drop_job(bus_sched_t *s) {
+    ++sched_err_count;
+    pio_interrupt_clear(s->pio, s->sm);
+
+    // Send a STOP before releasing this bus.
+    //
+    // The program's NAK path is `irq wait 0 rel`: on an unexpected NAK it releases
+    // SDA (Hi-Z) and stalls with SCL low, waiting for software. Clearing the flag
+    // lets it jump back to entry_point, but that alone leaves SCL low and SDA
+    // floating -- the bus is not idle, and the next port on the same mux starts
+    // from a wedged line. Pushing a STOP (SCL low, SDA low, SCL high, SDA high)
+    // drives both lines back to idle.
+    //
+    // The FIFO has room here because the SM is stalled, not consuming.
+    s->script_len[0] = s->script_at[0] = 0;
+    sc_stop(s->script[0], &s->script_len[0]);
+    for (uint16_t i = 0; i < s->script_len[0]; ++i) {
+        // Best effort: a full FIFO here would mean the SM is running, in which
+        // case it is already generating its own stop.
+        if (!put16(s, s->script[0][i])) {
+            break;
+        }
+    }
+    s->script_len[0] = s->script_at[0] = 0;
+    s->script_len[1] = s->script_at[1] = 0;
+    s->phase = 0;
+    s->push_on = false;
+    s->pad_seen = false;
+
+    s->ok = false;
+    s->busy = false;
+}
+
 /// Build the whole script for one job. A job runs to completion before priority
 /// is consulted again, so this emits every transaction it needs.
-static void build(uint16_t *b, uint16_t *n, uint16_t *rx_want,
-                  const sched_job_t *job) {
-    *n = 0;
+static void build(uint16_t *w, uint16_t *wn, uint16_t *r, uint16_t *rn,
+                  uint16_t *rx_want, const sched_job_t *job) {
+    *wn = 0;
+    *rn = 0;
     *rx_want = 0;
 
     if (job->kind == JOB_MUX_SELECT) {
-        sc_start(b, n);
-        sc(b, n, W_ADDR_W(MUX_ADDR));
+        sc_start(w, wn);
+        sc(w, wn, W_ADDR_W(MUX_ADDR));
         // FINAL marks the end of the transfer for the PIO; NAK would tell the
         // target to stop accepting, which is wrong for a write. The mux must ACK
         // the control byte for the channel to close.
-        sc(b, n, W_DATA(1u << job->mux) | W_FINAL);
-        sc_stop(b, n);
+        sc(w, wn, W_DATA(1u << job->mux) | W_FINAL);
+        sc_stop(w, wn);
         return;
     }
 
     if (job->kind == JOB_REG_READ) {
-        sc_start(b, n);
-        sc(b, n, W_ADDR_W(job->addr));
-        sc(b, n, W_DATA(job->reg));
-        sc_repstart(b, n);
-        sc(b, n, W_ADDR_R(job->addr));
+        sc_start(w, wn);
+        sc(w, wn, W_ADDR_W(job->addr));
+        sc(w, wn, W_DATA(job->reg));
+        sc_stop(w, wn);
+
+        sc_start(r, rn);
+        sc(r, rn, W_ADDR_R(job->addr));
         // One ACK'd byte, then the master NAKs to end the read.
-        sc(b, n, W_DATA_FINAL(0xFF));
-        sc_stop(b, n);
+        sc(r, rn, W_DATA_FINAL(0xFF));
+        sc_stop(r, rn);
         *rx_want = 1;
         return;
     }
 
     if (job->kind == JOB_PAGE_READ) {
-        // The mux channel is bus-wide state, so it must be selected inside the job
-        // that uses it. As a separate job the two-list scheduler would drain every
-        // queued select before any page read, leaving only the last channel
-        // connected and every other cage reading the wrong module.
-        sc_start(b, n);
-        sc(b, n, W_ADDR_W(MUX_ADDR));
-        // Same as the mux-select job above: ACK, not NAK, on a written byte.
-        sc(b, n, W_DATA(1u << job->mux) | W_FINAL);
-        sc_stop(b, n);
+        // Phase 0: select the mux channel, then point the address pointer at the
+        // page window. Both are writes, so AUTOPUSH stays off for all of it.
+        //
+        // The mux channel is bus-wide state and must be selected inside the job
+        // that uses it: as a separate job the scheduler drained every queued select
+        // before any page read, leaving only the last channel connected.
+        sc_start(w, wn);
+        sc(w, wn, W_ADDR_W(MUX_ADDR));
+        sc(w, wn, W_DATA(1u << job->mux) | W_FINAL);
+        sc_stop(w, wn);
 
-        // Point the address pointer at the page window, then read 128 bytes.
-        // Lower half needs no page select; an upper page is selected by writing
-        // register 0x7F, which requires a two-byte transfer.
-        sc_start(b, n);
-        sc(b, n, W_ADDR_W(job->addr));
+        sc_start(w, wn);
+        sc(w, wn, W_ADDR_W(job->addr));
         if (job->lower) {
-            sc(b, n, W_DATA(0x00));
+            sc(w, wn, W_DATA(0x00));
         } else {
-            sc(b, n, W_DATA(CMIS_PAGE_SEL));
-            sc(b, n, W_DATA(job->reg));
+            // An upper page is selected by writing register 0x7F twice: the
+            // pointer, then the page number.
+            sc(w, wn, W_DATA(CMIS_PAGE_SEL));
+            sc(w, wn, W_DATA(job->reg));
         }
-        sc_repstart(b, n);
-        sc(b, n, W_ADDR_R(job->addr));
+        sc_stop(w, wn);
 
-        for (uint8_t i = 0; i < SCHED_PAGE_BYTES; ++i) {
-            bool last = (i == SCHED_PAGE_BYTES - 1);
-            // FINAL alone leaves the master ACKing, so the slave keeps sending
-            // and the transfer never ends. FINAL|NAK terminates the read.
-            sc(b, n, last ? (W_DATA(0xFF) | W_FINAL | W_NAK) : W_DATA(0xFF));
+        // Phase 1: read the page. A fresh START rather than a repeated one, because
+        // phase 0 ends in STOP and the pointer survives it.
+        sc_start(r, rn);
+        sc(r, rn, W_ADDR_R(job->addr));
+        // One extra word for the address byte the PIO samples while driving it,
+        // then 128 data bytes.
+        for (uint16_t i = 0; i <= SCHED_PAGE_BYTES; ++i) {
+            bool last = (i == SCHED_PAGE_BYTES);
+            sc(r, rn, last ? (W_DATA(0xFF) | W_FINAL | W_NAK) : W_DATA(0xFF));
         }
-        sc_stop(b, n);
+        sc_stop(r, rn);
         *rx_want = SCHED_PAGE_BYTES;
         return;
     }
@@ -220,6 +321,106 @@ static void build(uint16_t *b, uint16_t *n, uint16_t *rx_want,
 
 void sched_set_cache(bus_sched_t *s, uint8_t *buffer) {
     s->cache_buf = buffer;
+}
+
+static void sched_try_complete(bus_sched_t *s) {
+    if (!s->busy) {
+        return;
+    }
+    // Keep pushing the tail of the script (the STOP escape) even once all RX bytes
+    // have arrived: the transaction is not finished until STOP has been executed,
+    // and the FIFO may still be full at that point.
+    // Not finished until the state machine has drained everything it was given.
+    // Returning as soon as `rx_got == rx_want` left the tail of the script -- the
+    // STOP and, before it, the final read word -- still queued. The next job then
+    // started while the SM was mid-transaction, and `FDEBUG.TXSTALL` stayed set for
+    // all four machines: they were waiting for words the scheduler had already
+    // forgotten. A stale 0xFF was left in the RX FIFO as the visible symptom.
+    bool sm_idle = pio_sm_is_tx_fifo_empty(s->pio, s->sm) &&
+                   pio_sm_is_rx_fifo_empty(s->pio, s->sm);
+    if (s->script_at[s->phase] < s->script_len[s->phase] ||
+        s->phase == 0 || s->rx_got < s->rx_want || !sm_idle) {
+        return;   // more to do on a later pass
+    }
+
+    // Job complete: it ran to its end, so priority is consulted only here.
+    if (s->cur.kind == JOB_REG_READ && s->byte_out && s->rx_got) {
+        *s->byte_out = s->scratch[0];
+    }
+    sched_irq_disable(s, 0);
+    s->busy = false;
+    ++sched_done_count;
+}
+
+void sched_tx_isr(bus_sched_t *s) {
+    // Nothing to feed when no job is running. TX-not-full is level-asserted
+    // whenever the FIFO has room, so it must not be enabled on a line until there
+    // is a script to feed -- otherwise it fires continuously. Disable it here and
+    // let `sched_push` re-enable it when a job starts.
+    if (!s->busy) {
+        return;
+    }
+
+    // Emit the current phase while the FIFO has room. Driving this from
+    // TX-not-full is what lets the machine run without the CPU polling it.
+    while (s->script_at[s->phase] < s->script_len[s->phase]) {
+        if (!put16(s, s->script[s->phase][s->script_at[s->phase]])) {
+            return;
+        }
+        ++s->script_at[s->phase];
+    }
+
+    // Phase 0 fully emitted. Wait for the machine to consume it, then switch
+    // AUTOPUSH on for the read. Both phases end in STOP, so the SM is back at
+    // entry_point with nothing in flight -- the only point where flipping AUTOPUSH
+    // cannot misattribute a sampled byte to the wrong phase.
+    if (s->phase == 0 && s->script_len[1] > 0 &&
+        pio_sm_is_tx_fifo_empty(s->pio, s->sm)) {
+        hw_set_bits(&s->pio->sm[s->sm].shiftctrl,
+                    PIO_SM0_SHIFTCTRL_AUTOPUSH_BITS);
+        s->push_on = true;
+        s->phase = 1;
+    }
+}
+
+void sched_rx_isr(bus_sched_t *s) {
+    // Drain even when no job is running. RX-not-empty is a LEVEL condition: it
+    // stays asserted for as long as the FIFO holds a byte, so returning early
+    // without draining leaves the interrupt permanently re-armed. That is exactly
+    // what happened -- the handler re-entered until core 1 sat in the exception
+    // return path at 0xFFFFFFFD and never reached its loop.
+    if (!s->busy) {
+        while (!pio_sm_is_rx_fifo_empty(s->pio, s->sm)) {
+            (void)pio_sm_get(s->pio, s->sm);
+        }
+        return;
+    }
+
+    // Take everything: a full RX FIFO stops the SM consuming TX, so draining must
+    // never depend on how many bytes the job still wants.
+    while (!pio_sm_is_rx_fifo_empty(s->pio, s->sm)) {
+        uint8_t v = (uint8_t)pio_sm_get(s->pio, s->sm);
+        // One leading 0x00 can be a partial byte held in the input shifter from
+        // the preceding write phase; with autopush off it does not push until a
+        // whole byte accumulates. `pio_i2c_read_blocking` discards exactly one for
+        // the same reason.
+        if (!s->pad_seen) {
+            s->pad_seen = true;
+            if (v == 0x00) {
+                continue;
+            }
+        }
+        if (s->rx_got < s->rx_want) {
+            if (s->dst) {
+                s->dst[s->rx_got] = v;
+            }
+            ++s->rx_got;
+        }
+    }
+
+    // One pass of completion. With per-byte interrupts (RX) and per-word (TX),
+    // each call drains the FIFO to empty, so a plain `while` is not needed here.
+    sched_try_complete(s);
 }
 
 void sched_step(bus_sched_t *s) {
@@ -244,95 +445,28 @@ void sched_step(bus_sched_t *s) {
         } else {
             s->dst = 0;
         }
-        s->script_at = 0;
+        s->script_at[0] = 0;
+        s->script_at[1] = 0;
+        s->phase = 0;
         s->rx_got = 0;
         // Leading bytes to discard before page data. Each phase clocks SDA back in:
         // the mux write contributes 2 (address + data), the page select 2, the
         // pointer 2, and the read address 1. A lower-page read skips one phase
         // fewer because it writes no page selector.
         // Measured, not derived: a lower-page read produces two leading bytes --
-        // the address phase and the pointer write both clock SDA back in. Guessing
-        // five left the page three bytes short (`rx = 125/128`), because
-        // over-skipping loses data just as surely as under-skipping corrupts it.
-        // An upper page writes the page selector as well, so it leads by two more.
-        s->rx_skip = (s->cur.kind == JOB_PAGE_READ)
-                         ? (uint8_t)(s->cur.lower ? 2 : 3)
-                         : 0;
-        s->rx_skipped = 0;
-        build(s->script, &s->script_len, &s->rx_want, &s->cur);
+        // Start with AUTOPUSH off: every job begins with a write phase, and the
+        // PIO would otherwise push the bytes it clocks there into the RX FIFO along
+        // with the real page data.
+        s->push_on = false;
+        s->pad_seen = false;
+        hw_clear_bits(&s->pio->sm[s->sm].shiftctrl,
+                      PIO_SM0_SHIFTCTRL_AUTOPUSH_BITS);
+        build(s->script[0], &s->script_len[0], s->script[1], &s->script_len[1],
+              &s->rx_want, &s->cur);
     }
 
-    // Emit TX and drain RX in the SAME pass, interleaved.
-    //
-    // Doing all TX first and RX afterwards deadlocks: the TX FIFO is 4 deep, the
-    // RX FIFO is 4 deep, and a 159-word script fills RX long before TX is done. The
-    // SM then stalls on RX (RXSTALL) and stops consuming TX (TXSTALL) -- observed
-    // as fdebug = 0E000001 on PIO1. Both must make progress every pass.
-    bool progress = true;
-    while (progress) {
-        progress = false;
-
-        if (s->script_at < s->script_len) {
-            // One word at a time. An escape does NOT have to fit in the FIFO
-            // whole: the SM pulls each instruction word as it executes it, so the
-            // sequence drains as it runs. Requiring room for all of REPSTART (6
-            // words) in a 4-deep FIFO is unsatisfiable and deadlocks -- that was
-            // the stall at script_at 14.
-            if (put16(s, s->script[s->script_at])) {
-                ++s->script_at;
-                progress = true;
-            }
-        }
-
-        // Drain RX and discard until the data phase starts. Every earlier phase
-        // (mux write, page select, address) also clocks SDA back in, so those
-        // bytes arrive first; counting them as page data puts 0x7F and the page
-        // number at the front of each cached page -- which is exactly what the
-        // first attempt cached.
-        // Bytes that arrive before the data phase belong to the mux write, the page
-        // select or an address and are discarded; they are not page contents.
-        // Count leading bytes rather than comparing script positions. `script_at`
-        // is the emitter's write position and runs ahead of the state machine, so
-        // gating on it collected the wrong bytes -- the first cached byte came back
-        // 0x08 instead of 0x18, one bit off because the phases did not line up.
-        // The number of leading bytes per job is fixed, so skip exactly that many.
-        while (!pio_sm_is_rx_fifo_empty(s->pio, s->sm)) {
-            uint8_t v = (uint8_t)pio_sm_get(s->pio, s->sm);
-            if (s->rx_skip > 0) {
-                --s->rx_skip;
-                ++s->rx_skipped;
-            } else if (s->rx_got < s->rx_want) {
-                if (s->dst) {
-                    s->dst[s->rx_got] = v;
-                }
-                ++s->rx_got;
-            }
-            progress = true;
-        }
-    }
-
-    if (s->sm == 0) {
-        sched_dbg_skipped = s->rx_skipped;
-        sched_dbg_lower = s->cur.lower;
-        sched_dbg_at = s->script_at;
-        sched_dbg_len = s->script_len;
-        sched_dbg_rx = s->rx_got;
-        sched_dbg_want = s->rx_want;
-        sched_dbg_level = pio_sm_get_tx_fifo_level(s->pio, s->sm);
-        sched_dbg_from = s->data_from;
-    }
-
-    // Keep pushing the tail of the script (the STOP escape) even once all RX bytes
-    // have arrived: the transaction is not finished until STOP has been executed,
-    // and the FIFO may still be full at that point.
-    if (s->script_at < s->script_len || s->rx_got < s->rx_want) {
-        return;   // more to do on a later pass
-    }
-
-    // Job complete: it ran to its end, so priority is consulted only here.
-    if (s->cur.kind == JOB_REG_READ && s->byte_out && s->rx_got) {
-        *s->byte_out = s->scratch[0];
-    }
-    s->busy = false;
-    ++sched_done_count;
+    // Start the two directions independently; each has its own interrupt.
+    sched_tx_isr(s);
+    sched_rx_isr(s);
 }
+

@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.13)
 include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)
 project(i2c_bench_fw C CXX ASM)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 pico_sdk_init()
 
@@ -76,3 +78,20 @@ target_link_libraries(hw_scan pico_stdlib hardware_i2c)
 pico_enable_stdio_uart(hw_scan 1)
 pico_enable_stdio_usb(hw_scan 0)
 pico_add_extra_outputs(hw_scan)
+
+# DMA-driven parallel PIO I2C: the CPU never touches the data path.
+add_executable(dma_scan
+    dma_scan.cpp
+)
+pico_generate_pio_header(dma_scan ${CMAKE_CURRENT_LIST_DIR}/../pico-examples/pio/i2c/i2c.pio)
+target_include_directories(dma_scan PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+target_link_libraries(dma_scan
+    pico_stdlib
+    hardware_pio
+    hardware_dma
+    hardware_irq
+    hardware_clocks
+)
+pico_enable_stdio_uart(dma_scan 1)
+pico_enable_stdio_usb(dma_scan 0)
+pico_add_extra_outputs(dma_scan)
