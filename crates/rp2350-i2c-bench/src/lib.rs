@@ -70,6 +70,7 @@ pub mod emu_workarounds;
 pub mod synthetic_rom;
 pub mod cmis;
 pub mod device;
+pub mod hw_i2c;
 pub mod devices;
 pub mod firmware;
 pub mod interaction;

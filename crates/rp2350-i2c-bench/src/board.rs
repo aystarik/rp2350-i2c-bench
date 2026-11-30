@@ -149,6 +149,8 @@ pub struct Board {
     /// LOW. They are outside the I2C bus model, so `tick` compiles them into
     /// `gpio_external_*` alongside the bus pads.
     pub oob_irq_lines: Vec<(u8, bool)>,
+    /// Count of hardware-I2C ops replayed, for diagnostics.
+    pub hw_i2c_ops: u64,
 }
 
 impl Board {
@@ -184,6 +186,7 @@ impl Board {
             faults: Vec::new(),
             trace: None,
             oob_irq_lines: Vec::new(),
+            hw_i2c_ops: 0,
         };
 
         for n in 0..sfp_buses {
@@ -192,6 +195,21 @@ impl Board {
         let oob_start = sfp_buses;
         for k in 0..oob_buses {
             board.add_oob_bus(oob_start + k);
+        }
+        // The two hardware controllers answer for the OOB buses. Let the board
+        // decide ACK/NAK by replaying transactions against the real device models,
+        // rather than the peripheral guessing from an empty address list.
+        // Install a responder per controller, pointing at the decoder for the bus
+        // that controller drives. Done after the buses are built so the pointers
+        // are stable; `Board` owns both and never moves either.
+        for (ctrl, bus_idx) in [(0usize, 8usize), (1, 9)] {
+            if bus_idx < board.buses.len() {
+                let ptr = &mut board.buses[bus_idx].targets as *mut _;
+                // SAFETY: the decoder outlives the responder and `Board::tick`
+                // serialises every call; see `hw_i2c::BenchResponder`.
+                board.emu.bus.i2c[ctrl].responder =
+                    Some(Box::new(unsafe { crate::hw_i2c::BenchResponder::new(ptr) }));
+            }
         }
         // Wire the PCA9698 INT lines into the MCU by default: the spec connects
         // PCA9698_INT0_N/INT1_N to GPIOs, and firmware takes presence changes as
@@ -404,6 +422,7 @@ impl Board {
                 .store((prev_val & !bit) | level, std::sync::atomic::Ordering::Relaxed);
         }
     }
+
 
     /// Run one simulated cycle: emulator step, bus resolve, push back.
     pub fn tick(&mut self) {

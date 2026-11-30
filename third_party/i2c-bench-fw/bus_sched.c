@@ -60,6 +60,8 @@ _Static_assert(SCHED_SCRIPT_MAX >= 159, "script buffer too small for a page read
 volatile uint32_t sched_done_count;
 volatile uint32_t sched_err_count;
 volatile uint32_t sched_pick_count;
+volatile uint32_t sched_dbg_skipped;
+volatile uint32_t sched_dbg_lower;
 // Last-seen executor state of bus 0, for the bench to read.
 volatile uint32_t sched_dbg_at;
 volatile uint32_t sched_dbg_len;
@@ -151,10 +153,9 @@ static void sc_stop(uint16_t *b, uint16_t *n) {
 /// Build the whole script for one job. A job runs to completion before priority
 /// is consulted again, so this emits every transaction it needs.
 static void build(uint16_t *b, uint16_t *n, uint16_t *rx_want,
-                  const sched_job_t *job, uint16_t *rx_start) {
+                  const sched_job_t *job) {
     *n = 0;
     *rx_want = 0;
-    *rx_start = 0;
 
     if (job->kind == JOB_MUX_SELECT) {
         sc_start(b, n);
@@ -200,10 +201,7 @@ static void build(uint16_t *b, uint16_t *n, uint16_t *rx_want,
         }
         sc_repstart(b, n);
         sc(b, n, W_ADDR_R(job->addr));
-        // From here on, RX bytes are page data. Everything before it -- the mux
-        // write, the page select, the address phases -- also clocks SDA back in,
-        // and those bytes are discarded rather than cached.
-        *rx_start = *n;
+
         for (uint8_t i = 0; i < SCHED_PAGE_BYTES; ++i) {
             bool last = (i == SCHED_PAGE_BYTES - 1);
             // FINAL alone leaves the master ACKing, so the slave keeps sending
@@ -244,7 +242,20 @@ void sched_step(bus_sched_t *s) {
         }
         s->script_at = 0;
         s->rx_got = 0;
-        build(s->script, &s->script_len, &s->rx_want, &s->data_from, &s->cur);
+        // Leading bytes to discard before page data. Each phase clocks SDA back in:
+        // the mux write contributes 2 (address + data), the page select 2, the
+        // pointer 2, and the read address 1. A lower-page read skips one phase
+        // fewer because it writes no page selector.
+        // Measured, not derived: a lower-page read produces two leading bytes --
+        // the address phase and the pointer write both clock SDA back in. Guessing
+        // five left the page three bytes short (`rx = 125/128`), because
+        // over-skipping loses data just as surely as under-skipping corrupts it.
+        // An upper page writes the page selector as well, so it leads by two more.
+        s->rx_skip = (s->cur.kind == JOB_PAGE_READ)
+                         ? (uint8_t)(s->cur.lower ? 2 : 3)
+                         : 0;
+        s->rx_skipped = 0;
+        build(s->script, &s->script_len, &s->rx_want, &s->cur);
     }
 
     // Emit TX and drain RX in the SAME pass, interleaved.
@@ -276,13 +287,17 @@ void sched_step(bus_sched_t *s) {
         // first attempt cached.
         // Bytes that arrive before the data phase belong to the mux write, the page
         // select or an address and are discarded; they are not page contents.
-        // `script_at` counts words *emitted*, which races ahead of the SM. Use the
-        // fact that the data phase has started once the emitter has gone past it,
-        // but gate on RX availability rather than on completion: >= not >.
-        bool in_data = (s->script_at >= s->data_from);
+        // Count leading bytes rather than comparing script positions. `script_at`
+        // is the emitter's write position and runs ahead of the state machine, so
+        // gating on it collected the wrong bytes -- the first cached byte came back
+        // 0x08 instead of 0x18, one bit off because the phases did not line up.
+        // The number of leading bytes per job is fixed, so skip exactly that many.
         while (!pio_sm_is_rx_fifo_empty(s->pio, s->sm)) {
             uint8_t v = (uint8_t)pio_sm_get(s->pio, s->sm);
-            if (in_data && s->rx_got < s->rx_want) {
+            if (s->rx_skip > 0) {
+                --s->rx_skip;
+                ++s->rx_skipped;
+            } else if (s->rx_got < s->rx_want) {
                 if (s->dst) {
                     s->dst[s->rx_got] = v;
                 }
@@ -293,6 +308,8 @@ void sched_step(bus_sched_t *s) {
     }
 
     if (s->sm == 0) {
+        sched_dbg_skipped = s->rx_skipped;
+        sched_dbg_lower = s->cur.lower;
         sched_dbg_at = s->script_at;
         sched_dbg_len = s->script_len;
         sched_dbg_rx = s->rx_got;

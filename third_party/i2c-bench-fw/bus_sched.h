@@ -70,6 +70,8 @@ typedef struct {
     uint16_t rx_want;
     uint16_t rx_got;
     uint16_t data_from;   /* script index where RX bytes become real page data */
+    uint8_t  rx_skip;     /* leading RX bytes to discard before page data */
+    uint8_t  rx_skipped;  /* diagnostic: how many were discarded */
 
     /* Job progress. Kept across passes, since a job runs to completion before
      * priority is consulted again. */

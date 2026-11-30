@@ -34,6 +34,7 @@ target_include_directories(cmis_read_bench PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(cmis_read_bench
     pico_stdlib
     hardware_pio
+    hardware_i2c
 )
 pico_enable_stdio_uart(cmis_read_bench 1)
 pico_enable_stdio_usb(cmis_read_bench 0)
@@ -61,7 +62,17 @@ target_link_libraries(i2c_cli
     pico_stdlib
     pico_multicore
     hardware_pio
+    hardware_i2c
 )
 pico_enable_stdio_uart(i2c_cli 1)
 pico_enable_stdio_usb(i2c_cli 0)
 pico_add_extra_outputs(i2c_cli)
+
+# pico-examples' i2c/bus_scan, on the bench's hardware I2C0 pins. Used as the
+# oracle for the hardware-I2C path: if this cannot see a device the bench model is
+# at fault, not the firmware under test.
+add_executable(hw_scan hw_scan.c)
+target_link_libraries(hw_scan pico_stdlib hardware_i2c)
+pico_enable_stdio_uart(hw_scan 1)
+pico_enable_stdio_usb(hw_scan 0)
+pico_add_extra_outputs(hw_scan)

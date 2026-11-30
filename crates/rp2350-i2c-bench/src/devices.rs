@@ -818,6 +818,21 @@ impl Pca9698 {
     /// The previous mapping used `(cage % 32) / 8`, which spread cages 0..31 over
     /// banks 0-3 — putting cages 8..15 on `IntL` and cages 16..31 on output banks,
     /// where `pin_levels` masks them away and they read as never present.
+    /// Diagnostic accessors: the pointer and whether an address phase is still
+    /// waiting for its pointer byte.
+    pub fn ptr_now(&self) -> u8 {
+        self.ptr
+    }
+    pub fn awaiting_pointer(&self) -> bool {
+        self.expect_pointer
+    }
+    pub fn config0(&self) -> u8 {
+        self.config[0]
+    }
+    pub fn in0(&self) -> u8 {
+        self.inputs[0]
+    }
+
     pub fn set_cage_present(&mut self, cage: usize, inserted: bool) {
         let port = OobBank::MOD_PRS_L;
         let bit = 1u8 << (cage % 8);

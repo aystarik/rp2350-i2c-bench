@@ -23,10 +23,17 @@
 #include "pico/stdlib.h"
 #include "pico/multicore.h"
 #include "hardware/pio.h"
+#include "hardware/i2c.h"
 #include "hardware/sync.h"
 #include "pico/util/queue.h"
 #include "pio_i2c.h"
 #include "bus_sched.h"
+
+// Bench diagnostics, read from memory rather than UART: a trace that silently
+// fails to print has misled this work more than once.
+volatile uint32_t engine_bank_calls;   // expander register reads attempted
+volatile uint32_t engine_oob_entries;  // REQ_OOB requests received
+volatile uint32_t main_loops;
 
 // --- OOB interrupt lines ---------------------------------------------------
 // The PCA9698s drive these open-drain, active LOW: asserted means the MCU pin
@@ -44,8 +51,18 @@
 #define PIN_SDA(bus) (PIN_BASE + 2 * (bus))
 #define PIN_SCL(bus) (PIN_BASE + 2 * (bus) + 1)
 #define NUM_BUSES 10
-// Buses 8 and 9 are the hardware-I2C OOB stand-ins that carry the PCA9698s.
+// Buses 8 and 9 are the hardware I2C controllers, which carry the PCA9698s.
+//
+// On silicon these are I2C0/I2C1 at 1 MHz Fm+, not PIO — the spec allocates PIO0
+// to JTAG and PIO1/PIO2 to the eight SFP buses, and reserves two dedicated pins
+// per hardware controller. GPIO 28-31 are used here because 4-23 carry the PIO
+// buses and 24-26 the OOB interrupt lines.
 #define OOB_BUS 8
+#define OOB_I2C0_SDA 28
+#define OOB_I2C0_SCL 29
+#define OOB_I2C1_SDA 30
+#define OOB_I2C1_SCL 31
+#define OOB_I2C_HZ 1000000
 
 // One TCA9548A per SFP bus, and the management interface on every channel.
 #define MUX_ADDR 0x70
@@ -364,27 +381,27 @@ static void i2c_reg_read(uint8_t bus, uint8_t addr, uint8_t reg, uint8_t len,
 }
 
 
+static i2c_inst_t *oob_i2c(uint8_t bus) {
+    return (bus == 8) ? i2c0 : i2c1;
+}
+
 static uint8_t engine_reg_read_bank(uint8_t bus, uint8_t addr, uint8_t reg) {
-    // One register byte from an expander, on the engine core.
+    ++engine_bank_calls;
+    // One register byte from a PCA9698, over the hardware I2C controller.
     //
-    // Deliberately a thin wrapper over the pure transfer: `i2c_reg_read` moves no
-    // data across cores, so this is safe here. Calling a *handler* such as
-    // `core_engine`'s read path from this core is what deadlocked before.
-    //
-    // `pio_i2c_read_blocking` clocks len+1 words: the PIO bit loop does
-    // `out pindirs` and `in pins` unconditionally, so while the master drives the
-    // address byte the state machine shifts SDA back in, and the driver discards
-    // that as the address. Asking for one byte therefore leaves nothing -- the
-    // caller gets the address back (0x41 for 0x20). Ask for two and keep the
-    // second.
-    uint8_t buf[2];
-    resp_t r;
-    memset(&r, 0, sizeof(r));
-    i2c_reg_read(bus, addr, reg, 1, buf, &r);
-    if (r.err) {
+    // These buses are I2C0/I2C1 on silicon (spec section 3), not PIO: PIO0 is
+    // JTAG and PIO1/PIO2 are the eight SFP buses. Using the SDK here also removes
+    // the PIO-specific byte accounting -- no address-word artefact, no autopush
+    // flush, no len+1 dance.
+    i2c_inst_t *i2c = oob_i2c(bus);
+    uint8_t value = 0xFF;
+    if (i2c_write_blocking(i2c, addr, &reg, 1, false) != 1) {
         return 0xFF;
     }
-    return buf[0];
+    if (i2c_read_blocking(i2c, addr, &value, 1, false) != 1) {
+        return 0xFF;
+    }
+    return value;
 }
 
 // Fetch the six cached CMIS pages for one cage into one buffer.
@@ -541,6 +558,7 @@ static void core_engine(void) {
                 }
                 queue_add_blocking(&resp_queue, &rs);
             } else if (rq.op == REQ_OOB) {
+                ++engine_oob_entries;
                 oob_banks_t banks = { 0, 0, 0, 0 };
                 for (uint8_t bus = 8; bus <= 9; ++bus) {
                     for (uint8_t k = 0; k < 4; ++k) {
@@ -558,6 +576,10 @@ static void core_engine(void) {
                 queue_add_blocking(&oob_queue, &banks);
                 uint64_t raw_prs = (uint64_t)banks.prs_lo | ((uint64_t)banks.prs_hi << 32);
                 cmis_enqueue_refresh(~raw_prs);
+                // No resp_t for OOB: the banks struct is the whole reply. Falling
+                // through would block on resp_queue, which nothing drains, and
+                // core 1 would stop servicing every later request.
+                continue;
             } else {
                 rs.err = 1;
                 queue_add_blocking(&resp_queue, &rs);
@@ -594,6 +616,18 @@ static void dispatch(char *cmd) {
         printf("PONG\n");
     } else if (strcmp(cmd, "BUSES") == 0) {
         printf("BUSES %d\n", NUM_BUSES);
+    } else if (strcmp(cmd, "OOBRD") == 0) {
+        // Force one live read of every expander, bypassing the interrupt path.
+        // This exercises the hardware-I2C transport on its own: if it works here
+        // but not on interrupt, the fault is the GPIO edge, not the bus.
+        for (int b = 8; b <= 9; ++b) {
+            for (int k = 0; k < 4; ++k) {
+                uint8_t prs = engine_reg_read_bank((uint8_t)b, (uint8_t)(0x20 + k), 0x00);
+                uint8_t intr = engine_reg_read_bank((uint8_t)b, (uint8_t)(0x20 + k), 0x01);
+                printf("  b%d 0x%02X prs=%02X int=%02X\n",
+                       b, 0x20 + k, (unsigned)prs, (unsigned)intr);
+            }
+        }
     } else if (strcmp(cmd, "OOB") == 0) {
         // Report the shared state, and clear the dirty bits by reading them, which
         // is the spec's "clears on read" contract for usb_status_snapshot_t.
@@ -718,6 +752,10 @@ static void oob_service(void) {
 /// because it runs on the command core, which does not own the PIO blocks the
 /// expander read needs.
 static volatile bool oob_pending;
+/// Handler entries and main-loop iterations, readable from memory so the bench
+/// can tell "interrupt never arrived" from "core stuck" without trusting UART.
+volatile uint32_t oob_irq_entries;
+volatile uint32_t main_loops;
 
 static void oob_irq_handler(uint gpio, uint32_t events) {
     (void)events;
@@ -729,6 +767,7 @@ static void oob_irq_handler(uint gpio, uint32_t events) {
 }
 
 static void oob_poll(void) {
+
     if (!oob_pending) {
         return;
     }
@@ -766,7 +805,7 @@ int main(void) {
         // 32-word PC wrap.
         offset_of[k] = pio_add_program(block_of[k], &i2c_program);
     }
-    for (int b = 0; b < NUM_BUSES; ++b) {
+    for (int b = 0; b < 8; ++b) {
         int blk = b / 4;
         PIO p = block_of[blk];
         uint slot = (uint)(b % 4);
@@ -786,6 +825,19 @@ int main(void) {
     for (int b = 0; b < SCHED_BUS_COUNT; ++b) {
         sched_init(&sched[b], bus_pio[b], bus_sm[b]);
     }
+
+    // The two hardware controllers carry the PCA9698 expanders. 1 MHz Fm+ per
+    // spec section 3; these are dedicated pins, so they never contend with PIO.
+    i2c_init(i2c0, OOB_I2C_HZ);
+    gpio_set_function(OOB_I2C0_SDA, GPIO_FUNC_I2C);
+    gpio_set_function(OOB_I2C0_SCL, GPIO_FUNC_I2C);
+    gpio_pull_up(OOB_I2C0_SDA);
+    gpio_pull_up(OOB_I2C0_SCL);
+    i2c_init(i2c1, OOB_I2C_HZ);
+    gpio_set_function(OOB_I2C1_SDA, GPIO_FUNC_I2C);
+    gpio_set_function(OOB_I2C1_SCL, GPIO_FUNC_I2C);
+    gpio_pull_up(OOB_I2C1_SDA);
+    gpio_pull_up(OOB_I2C1_SCL);
 
     // OOB interrupt inputs: pulled up, active LOW.
     gpio_init(OOB_INT0_PIN);
@@ -813,6 +865,7 @@ int main(void) {
     oob_service();
 
     for (;;) {
+        ++main_loops;
         oob_poll();
         int ch = getchar_timeout_us(0);
         if (ch < 0) {

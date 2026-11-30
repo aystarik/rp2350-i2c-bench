@@ -27,6 +27,9 @@ use std::any::Any;
 
 use crate::bus::{Drive, Drive2, Levels};
 
+/// Recorded hardware-I2C transaction step, replayed by the board.
+pub use rp2350_emu::peripherals::i2c::I2cOp;
+
 /// A 7-bit I2C address. 10-bit addressing is not modelled.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Address(pub u8);
@@ -289,6 +292,67 @@ impl TargetDecoder {
     }
 
     /// Access a device by index, downcast to its concrete type.
+    /// Drive a device by address, bypassing the pin-level decoder.
+    ///
+    /// The hardware I2C peripheral cannot touch pads in this model, so its
+    /// transactions are delivered here instead. The same `I2cTarget` methods run
+    /// as on the PIO path, so both transports reach identical device state --
+    /// which is what makes the two comparable.
+    pub fn address(&mut self, addr: u8, read: bool) -> bool {
+        self.active = self
+            .slots
+            .iter()
+            .position(|slot| slot.device.matches(addr));
+        let Some(idx) = self.active else {
+            return false;
+        };
+        let dev = &mut self.slots[idx].device;
+        dev.on_start(!self.reading || self.prev.scl_high);
+        // Drive::Low means ACK; anything else is a NAK.
+        let drive = if read {
+            dev.on_address_read()
+        } else {
+            dev.on_address_write()
+        };
+        // Do NOT consume a data byte here. `on_read_byte` advances the device's
+        // register pointer, so calling it at address time and again on the Read op
+        // reads two registers and returns the second. The data byte is fetched by
+        // `read_byte`, once, when the master actually clocks it.
+        self.reading = read;
+        self.read_byte = 0;
+        matches!(drive, Drive::Low)
+    }
+
+    /// Master wrote a byte to the currently addressed device.
+    pub fn write_byte(&mut self, _addr: u8, byte: u8) -> bool {
+        let Some(idx) = self.active else {
+            return false;
+        };
+        matches!(self.slots[idx].device.on_write_byte(byte), Drive::Low)
+    }
+
+    /// Master read a byte from the currently addressed device.
+    /// Whether an address phase has selected a device.
+    pub fn has_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn read_byte(&mut self, _addr: u8) -> u8 {
+        let Some(idx) = self.active else {
+            return 0xFF;
+        };
+        let b = self.slots[idx].device.on_read_byte();
+        b
+    }
+
+    /// STOP or repeated START.
+    pub fn stop(&mut self, _addr: u8) {
+        if let Some(idx) = self.active {
+            self.slots[idx].device.on_stop();
+        }
+        self.active = None;
+    }
+
     pub fn device_mut<T: I2cTarget + 'static>(&mut self, index: usize) -> Option<&mut T> {
         self.slots
             .get_mut(index)?

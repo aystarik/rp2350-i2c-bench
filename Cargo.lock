@@ -71,7 +71,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "picoem-common"
 version = "0.2.2"
-source = "git+file:///home/aystarik/rp2350/third_party/fork?rev=888c0ea772234d389ea7b6daf6d460418e0e4787#888c0ea772234d389ea7b6daf6d460418e0e4787"
+source = "git+file:///home/aystarik/rp2350/third_party/fork?rev=15e297d67042dbdf7f3d76a0c05897e52f8c59b5#15e297d67042dbdf7f3d76a0c05897e52f8c59b5"
 dependencies = [
  "libc",
  "tracing",
@@ -105,7 +105,7 @@ dependencies = [
 [[package]]
 name = "rp2350-emu"
 version = "0.2.6"
-source = "git+file:///home/aystarik/rp2350/third_party/fork?rev=888c0ea772234d389ea7b6daf6d460418e0e4787#888c0ea772234d389ea7b6daf6d460418e0e4787"
+source = "git+file:///home/aystarik/rp2350/third_party/fork?rev=15e297d67042dbdf7f3d76a0c05897e52f8c59b5#15e297d67042dbdf7f3d76a0c05897e52f8c59b5"
 dependencies = [
  "picoem-common",
  "sha2",
