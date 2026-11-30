@@ -445,6 +445,15 @@ impl Board {
                 Self::apply_pad_fault(&mut self.emu, &b.wiring, fault);
             }
         }
+        // Re-derive the mux channel gates from each mux's control register. A
+        // firmware-driven mux write lands on the model but never calls
+        // `sync_gates` itself, so without this the gate stays shut and every read
+        // of a transceiver at 0x50 NACKs even though the channel was selected.
+        for i in 0..self.buses.len() {
+            if !self.buses[i].hardware_i2c {
+                self.sync_gates(i);
+            }
+        }
         self.push_oob_irqs();
         if self.trace.is_some() {
             let lv = self.levels_all();

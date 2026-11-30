@@ -53,6 +53,7 @@ pico_add_extra_outputs(two_core_probe)
 add_executable(i2c_cli
     i2c_cli.c
     pio_i2c.c
+    bus_sched.c
 )
 pico_generate_pio_header(i2c_cli ${CMAKE_CURRENT_LIST_DIR}/../pico-examples/pio/i2c/i2c.pio)
 target_include_directories(i2c_cli PRIVATE ${CMAKE_CURRENT_LIST_DIR})

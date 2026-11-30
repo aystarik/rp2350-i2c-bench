@@ -12,6 +12,35 @@ use rp2350_i2c_bench::synthetic_rom;
 
 const PIO0: u32 = 0x5020_0000;
 
+
+/// Look up a firmware symbol's address in the ELF symbol table.
+///
+/// Hardcoding addresses into `nm` output rots the moment the layout changes -- and
+/// these tests read firmware internals directly, so a silent shift means asserting
+/// against unrelated bytes.
+fn fw_symbol(name: &str) -> Option<u32> {
+    let elf = workspace_root().join("third_party/build-bench-fw/i2c_cli.elf");
+    let out = std::process::Command::new("arm-none-eabi-nm")
+        .arg(&elf)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        // "<addr> <type> <name>"
+        let mut it = line.split_whitespace();
+        let addr = it.next()?;
+        let _ty = it.next()?;
+        let sym = it.next()?;
+        if sym == name {
+            return u32::from_str_radix(addr, 16).ok();
+        }
+    }
+    None
+}
+
 fn workspace_root() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -801,7 +830,6 @@ fn gpio_edge_raises_the_bank_interrupt() {
 /// `arm-none-eabi-nm third_party/build-bench-fw/i2c_cli.elf`.
 #[test]
 fn oob_presence_is_published_as_a_shared_bitmap() {
-    const OOB_SHARED: u32 = 0x2000_0d48;
     const FW: &str = "third_party/build-bench-fw/i2c_cli.uf2";
 
     let p = workspace_root().join(FW);
@@ -809,6 +837,10 @@ fn oob_presence_is_published_as_a_shared_bitmap() {
         eprintln!("SKIP: build the bench firmware first");
         return;
     }
+    let Some(OOB_SHARED) = fw_symbol("oob_shared") else {
+        eprintln!("SKIP: symbol table unavailable");
+        return;
+    };
     let img = std::fs::read(&p).expect("read firmware");
     let mut board = standard_board();
     board.emu.load_bootrom(&synthetic_rom::synthetic_bootrom());
@@ -846,7 +878,9 @@ fn oob_presence_is_published_as_a_shared_bitmap() {
         "the change must also set dirty_ports_bitmap"
     );
 
-    // The rest, so every bit position is exercised.
+    // The rest. Insert them in one batch rather than one at a time: each
+    // insertion kicks off a shadow-cache refill for the newly present cages, so
+    // inserting serially makes the cost quadratic and the test take minutes.
     for bus in 0..8usize {
         for channel in 0..8usize {
             if (bus, channel) != (0, 3) {
@@ -854,12 +888,186 @@ fn oob_presence_is_published_as_a_shared_bitmap() {
             }
         }
     }
+    // Wait for the published state to catch up instead of guessing a cycle
+    // count: each insertion also triggers a shadow-cache refill, so the bus is
+    // busy long after the interrupt. Guessing a window here has already produced
+    // false conclusions twice.
+    let mut waited = 0u32;
+    while read64(&mut board, OOB_SHARED) != u64::MAX {
+        board.tick();
+        waited += 1;
+        assert!(
+            waited < 200_000_000,
+            "presence stuck at {:016X} after {waited} cycles, want all 64",
+            read64(&mut board, OOB_SHARED)
+        );
+    }
+
+}
+
+/// Inserting a module must pull its six CMIS pages into the shadow cache.
+///
+/// Spec rev 1.3 §5: a double-buffered ~98 KB cache holds six key pages for all 64
+/// ports (6 x 128 B x 64 per buffer), and "atomic pingpong swap eliminates mutex
+/// stalls" — the writer fills the inactive buffer and swaps one index.
+///
+/// Symbols from `arm-none-eabi-nm third_party/build-bench-fw/i2c_cli.elf`.
+#[test]
+fn insertion_fills_the_cmis_shadow_cache() {
+    const FW: &str = "third_party/build-bench-fw/i2c_cli.uf2";
+
+    const PAGES: u32 = 6;
+    const PAGE_BYTES: u32 = 128;
+    const PORTS: u32 = 64;
+    const BUF_BYTES: u32 = PAGES * PAGE_BYTES * PORTS;
+
+    let p = workspace_root().join(FW);
+    if !p.exists() {
+        eprintln!("SKIP: build the bench firmware first");
+        return;
+    }
+    let (Some(OOB_SHARED), Some(CMIS_ACTIVE), Some(CMIS_CACHE)) = (
+        fw_symbol("oob_shared"),
+        fw_symbol("cmis_active_buf"),
+        fw_symbol("cmis_cache"),
+    ) else {
+        eprintln!("SKIP: symbol table unavailable");
+        return;
+    };
+    let img = std::fs::read(&p).expect("read firmware");
+    let mut board = standard_board();
+    board.emu.load_bootrom(&synthetic_rom::synthetic_bootrom());
+    board.load_uf2(&img).expect("load uf2");
+    board.emu.reset();
+    board.emu.step_quantum = 1;
+
     for _ in 0..3_000_000u32 {
         board.tick();
     }
+    let gen_before = board.emu.bus.read32(CMIS_ACTIVE, 0);
+
+    // Cage 3 of bus 0 lives at mux channel 3 of the first bus.
+    board.set_cage_inserted(CageId { bus: 0, channel: 3 }, true);
+    for _ in 0..20_000_000u32 {
+        board.tick();
+    }
+
+    let active = board.emu.bus.read32(CMIS_ACTIVE, 0);
+    assert_ne!(
+        active, gen_before,
+        "the buffer index must swap once the cache has been refilled"
+    );
+
+    // Slot 3's lower page 0x00 starts with the CMIS identifier 0x18 at byte 0.
+    let slot = 3u32;
+    let base = CMIS_CACHE + (active & 1) * BUF_BYTES + slot * PAGES * PAGE_BYTES;
+    let id = board.emu.bus.read32(base, 0) & 0xFF;
+    assert_eq!(
+        id, 0x18,
+        "slot {slot} lower page 0x00 byte 0 must be the CMIS identifier"
+    );
+
+    // Page 0 is sparse by nature (an identity page), so assert on content that
+    // must be there rather than on a word count. Byte 1 of lower page 0x00 is the
+    // CMIS revision, and upper page 0x00 carries the vendor name.
+    let revision = (board.emu.bus.read32(base, 0) >> 8) & 0xFF;
+    assert_ne!(revision, 0, "CMIS revision byte must be populated");
+
+    let upper = base + 5 * PAGE_BYTES;   // slot 5 of the page list is page 0x00 upper
+    let vendor = board.emu.bus.read32(upper, 0);
+    let ascii: Vec<u8> = (0..4).map(|i| ((vendor >> (8 * i)) & 0xFF) as u8).collect();
+    assert_eq!(
+        &ascii, b"\x18ACM",
+        "upper page 0x00 should hold the identifier then the vendor string, got {ascii:02X?}"
+    );
+
+    // Presence must be published independently of the cache.
+    let prs_lo = board.emu.bus.read32(OOB_SHARED, 0) as u64;
+    let prs_hi = board.emu.bus.read32(OOB_SHARED + 4, 0) as u64;
+    assert_eq!(
+        prs_lo | (prs_hi << 32),
+        1u64 << 3,
+        "only cage 3 should be present"
+    );
+}
+
+/// `int_l_bitmap` comes from the expanders' bank 1 and is independent of presence.
+///
+/// Kept separate from the all-64 presence test: that one fills the shadow cache
+/// for every cage, which takes minutes of simulated bus time, and IntL needs none
+/// of it.
+#[test]
+fn int_l_is_published_separately_from_presence() {
+    use rp2350_i2c_bench::devices::Pca9698;
+
+    const FW: &str = "third_party/build-bench-fw/i2c_cli.uf2";
+    let p = workspace_root().join(FW);
+    if !p.exists() {
+        eprintln!("SKIP: build the bench firmware first");
+        return;
+    }
+    let Some(OOB_SHARED) = fw_symbol("oob_shared") else {
+        eprintln!("SKIP: symbol table unavailable");
+        return;
+    };
+
+    let img = std::fs::read(&p).expect("read firmware");
+    let mut board = standard_board();
+    board.emu.load_bootrom(&synthetic_rom::synthetic_bootrom());
+    board.load_uf2(&img).expect("load uf2");
+    board.emu.reset();
+    board.emu.step_quantum = 1;
+
+    let mut read64 = |b: &mut rp2350_i2c_bench::board::Board, a: u32| -> u64 {
+        (b.emu.bus.read32(a, 0) as u64) | ((b.emu.bus.read32(a + 4, 0) as u64) << 32)
+    };
+
+    // One cage, so the cache fill stays small.
+    for _ in 0..3_000_000u32 {
+        board.tick();
+    }
+    board.set_cage_inserted(CageId { bus: 0, channel: 3 }, true);
+    for _ in 0..5_000_000u32 {
+        board.tick();
+    }
+    assert_eq!(read64(&mut board, OOB_SHARED), 1u64 << 3);
+    assert_eq!(
+        read64(&mut board, OOB_SHARED + 8),
+        0,
+        "an inserted module is not asserting an interrupt"
+    );
+
+    // Latch the interrupt line high first, so raising IntL produces a new falling
+    // edge rather than continuing an already-asserted line.
+    for k in 0..4 {
+        let _ = board
+            .buses[8]
+            .targets
+            .device_mut::<Pca9698>(k)
+            .expect("expander")
+            .int_asserted();
+    }
+    board
+        .buses[8]
+        .targets
+        .device_mut::<Pca9698>(0)
+        .expect("expander 0")
+        .set_cage_interrupt(5, true);
+
+    let mut waited = 0u32;
+    while read64(&mut board, OOB_SHARED + 8) != 1u64 << 5 {
+        board.tick();
+        waited += 1;
+        assert!(
+            waited < 60_000_000,
+            "int_l_bitmap stuck at {:016X}, want {:016X}",
+            read64(&mut board, OOB_SHARED + 8),
+            1u64 << 5
+        );
+    }
     assert_eq!(
         read64(&mut board, OOB_SHARED),
-        u64::MAX,
-        "all 64 cages present must set every bit"
+        1u64 << 3,
+        "raising IntL must not disturb mod_prs_bitmap"
     );
 }

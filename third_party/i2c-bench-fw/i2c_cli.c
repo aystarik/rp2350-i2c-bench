@@ -26,6 +26,7 @@
 #include "hardware/sync.h"
 #include "pico/util/queue.h"
 #include "pio_i2c.h"
+#include "bus_sched.h"
 
 // --- OOB interrupt lines ---------------------------------------------------
 // The PCA9698s drive these open-drain, active LOW: asserted means the MCU pin
@@ -45,6 +46,22 @@
 #define NUM_BUSES 10
 // Buses 8 and 9 are the hardware-I2C OOB stand-ins that carry the PCA9698s.
 #define OOB_BUS 8
+
+// One TCA9548A per SFP bus, and the management interface on every channel.
+#define MUX_ADDR 0x70
+#define SFP_ADDR 0x50
+
+// I2C bus rate for the PIO buses.
+//
+// pico-examples' PIO I2C example hardcodes 100 kHz; that value was inherited here
+// without ever being chosen, and it dominates every timing figure in this project
+// -- a full 49,152-byte cache refill is 4.42 s at 100 kHz against 1.11 s at
+// 400 kHz. 400 kHz is the Fast-mode rate CMIS management interfaces are specified
+// for.
+//
+// The divider is clk_sys / (32 * BUS_HZ) because the PIO program spends 32 clocks
+// per bit (4 instructions of delay either side of the SCL edge).
+#define BUS_HZ 400000u
 
 // --- core-to-core transport ------------------------------------------------
 //
@@ -75,8 +92,10 @@ typedef struct {
 
 /// OOB presence banks: one bit per cage, `ModPrsL` active low.
 typedef struct {
-    uint32_t lo;
-    uint32_t hi;
+    uint32_t prs_lo;   // ModPrsL, cages 0-31   (oob bus 8)
+    uint32_t prs_hi;   // ModPrsL, cages 32-63  (oob bus 9)
+    uint32_t int_lo;   // IntL,    cages 0-31
+    uint32_t int_hi;   // IntL,    cages 32-63
 } oob_banks_t;
 
 #define REQ_QUEUE_DEPTH 8
@@ -128,9 +147,9 @@ static void i2c_program_init_int(PIO pio, uint sm, uint offset, uint pin_sda, ui
     sm_config_set_out_shift(&c, false, true, 16);
     sm_config_set_in_shift(&c, false, true, 8);
 
-    // div = clk_sys / (32 * 100_000). For 150 MHz that is 46.875, so
-    // int = 46 and frac8 = round(0.875 * 256) = 224.
-    uint32_t denom = 32u * 100000u;
+    // div = clk_sys / (32 * BUS_HZ). At 150 MHz and 400 kHz that is 11.71875, so
+    // int = 11 and frac8 = round(0.71875 * 256) = 184.
+    uint32_t denom = 32u * BUS_HZ;
     uint32_t clk = clock_get_hz(clk_sys);
     uint32_t div_int = clk / denom;
     uint32_t rem = clk % denom;
@@ -177,6 +196,13 @@ static uint bus_sm[NUM_BUSES];
 /// The PIO block that actually owns a bus's pins, and its state machine index.
 static uint sm_for[NUM_BUSES];
 
+// One non-blocking scheduler per bus. Buses 0-7 carry SFP traffic and are driven
+// through these; buses 8-9 are the OOB expanders and stay on the simple path,
+// since they map to the hardware I2C controllers on real silicon and carry a
+// handful of bytes rather than page streams.
+#define SCHED_BUS_COUNT 8
+static bus_sched_t sched[SCHED_BUS_COUNT];
+
 static char line[128];
 static size_t line_len;
 
@@ -196,7 +222,6 @@ typedef struct {
     uint64_t mod_prs_bitmap;    // 1 = module present
     uint64_t int_l_bitmap;      // 1 = module interrupt asserted
     uint64_t dirty_ports_bitmap;// 1 = unread change, clears on read
-    uint32_t blackbox_count;    // unread events in the ring
 } oob_shared_t;
 
 // Single writer (the engine core servicing the interrupt); readers on the other
@@ -210,6 +235,51 @@ const volatile oob_shared_t *oob_shared_snapshot(void) { return &oob_shared; }
 /// Set once the first OOB read has populated the bitmaps, so the initial poll
 /// establishes the baseline rather than reporting all 64 as changes.
 static bool oob_primed;
+
+// --- shadow cache ----------------------------------------------------------
+//
+// Spec rev 1.3 §5: ~98 KB holding six key CMIS pages for all 64 ports
+// (6 x 128 B x 64 = 49,152 B per buffer). The host streams these over USB Bulk, so
+// a read never has to touch the I2C bus.
+//
+// TWO buffers, and the reason is cross-core, not cosmetic: the engine core fills
+// one while the command core (and, behind it, the host) reads the other. There is
+// no lock. That works because the only shared variable is `cmis_active_buf`, a
+// single aligned 32-bit index, so a swap is atomic and a reader sees either the
+// whole previous generation or the whole new one -- never a partially overwritten
+// page. Writing in place would need a mutex around every USB Bulk read, and a
+// reader holding it would stall the engine core's I2C traffic for the duration.
+//
+// The cost is memory: 2 x 49,152 B = 96 KB of the 520 KB SRAM.
+//
+// `mod_prs_bitmap` decides what is worth fetching: an empty cage has nothing to
+// read, and the spec's Core Isolation rule 3 says to skip it.
+
+#define CMIS_PAGE_COUNT 6
+#define CMIS_PAGE_BYTES 128
+#define CMIS_PORTS 64
+#define CMIS_BUF_BYTES (CMIS_PAGE_COUNT * CMIS_PAGE_BYTES * CMIS_PORTS)
+
+static const uint8_t cmis_cached_pages[CMIS_PAGE_COUNT] = {
+    0x00, 0x01, 0x02, 0x10, 0x11, 0x00,   // page 0x00 twice: lower and upper halves
+};
+
+static uint8_t cmis_cache[2][CMIS_BUF_BYTES];
+/// Cages already present in the active buffer. The engine core owns this: it must
+/// not read `oob_shared.mod_prs_bitmap`, which the command core updates only after
+/// the banks reply, so the difference would always be empty.
+static uint64_t cmis_cached_ports;
+static volatile uint32_t cmis_active_buf;   // index the host reads
+static uint32_t cmis_generation;
+
+/// Address of the buffer the host may read, and its generation.
+const uint8_t *cmis_cache_snapshot(uint32_t *generation) {
+    uint32_t idx = cmis_active_buf;
+    if (generation) {
+        *generation = cmis_generation;
+    }
+    return cmis_cache[idx & 1u];
+}
 static uint32_t oob_irq_count;
 
 // Integer parsing by hand. `atoi`/`sscanf` pull newlib's float formatting into
@@ -270,7 +340,7 @@ static void engine_scan(uint8_t bus, resp_t *r) {
 // running on the engine core would push bytes to the command core and then be
 // unable to read them back, deadlocking. Keeping the transfer and the FIFO
 // protocol in separate functions is what stops that happening again.
-static void i2c_reg_read(uint8_t bus, uint8_t addr, uint8_t len,
+static void i2c_reg_read(uint8_t bus, uint8_t addr, uint8_t reg, uint8_t len,
                          uint8_t *buf, resp_t *r) {
     if (len == 0 || len > 32) {
         len = (len > 32) ? 32 : 1;
@@ -280,8 +350,8 @@ static void i2c_reg_read(uint8_t bus, uint8_t addr, uint8_t len,
     // Two stock driver calls, the same primitives `READ` uses. A STOP between the
     // pointer write and the read is harmless here: neither the PCA9698 nor the
     // TCA9548A resets its address pointer on STOP.
-    uint8_t reg = 0x00;
-    if (pio_i2c_write_blocking(bus_pio[bus], bus_sm[bus], addr, &reg, 1) < 0) {
+    uint8_t ptr = reg;
+    if (pio_i2c_write_blocking(bus_pio[bus], bus_sm[bus], addr, &ptr, 1) < 0) {
         r->err = 1;
         return;
     }
@@ -294,12 +364,13 @@ static void i2c_reg_read(uint8_t bus, uint8_t addr, uint8_t len,
 }
 
 
-static uint8_t engine_reg_read(uint8_t bus, uint8_t addr) {
+static uint8_t engine_reg_read_bank(uint8_t bus, uint8_t addr, uint8_t reg) {
     // One register byte from an expander, on the engine core.
     //
-    // Deliberately a thin wrapper over the pure transfer: `i2c_reg_read` does no
-    // FIFO traffic, so this is safe here. Calling a *handler* such as
+    // Deliberately a thin wrapper over the pure transfer: `i2c_reg_read` moves no
+    // data across cores, so this is safe here. Calling a *handler* such as
     // `core_engine`'s read path from this core is what deadlocked before.
+    //
     // `pio_i2c_read_blocking` clocks len+1 words: the PIO bit loop does
     // `out pindirs` and `in pins` unconditionally, so while the master drives the
     // address byte the state machine shifts SDA back in, and the driver discards
@@ -309,52 +380,199 @@ static uint8_t engine_reg_read(uint8_t bus, uint8_t addr) {
     uint8_t buf[2];
     resp_t r;
     memset(&r, 0, sizeof(r));
-    i2c_reg_read(bus, addr, 1, buf, &r);
+    i2c_reg_read(bus, addr, reg, 1, buf, &r);
     if (r.err) {
         return 0xFF;
     }
     return buf[0];
 }
 
-static void core_engine(void) {
-    for (;;) {
-        req_t rq;
-        queue_remove_blocking(&req_queue, &rq);
+// Fetch the six cached CMIS pages for one cage into one buffer.
+//
+// Runs on the engine core: it is the only core allowed to touch the PIO buses.
+// `slot` is the cage index 0..63, which is also its offset in the buffer.
+static bool cmis_cache_port(uint8_t *dst, uint8_t bus, uint8_t mux_ch,
+                            uint8_t slot, uint8_t *work) {
+    // Select this transceiver's mux channel first; without it nothing at 0x50
+    // answers and every read NAKs.
+    //
+    // The TCA9548A control register is a one-hot channel MASK, not a channel
+    // number: writing 0x08 connects channel 3, and writing 0x03 would select
+    // channels 0 and 1 at once.
+    uint8_t mask = (uint8_t)(1u << mux_ch);
+    if (pio_i2c_write_blocking(bus_pio[bus], bus_sm[bus], MUX_ADDR, &mask, 1) < 0) {
+        return false;
+    }
 
-        resp_t rs;
-        memset(&rs, 0, sizeof(rs));
-        rs.op = rq.op;
-        rs.bus = rq.bus;
-
-        if (rq.op == REQ_SCAN) {
-            engine_scan(rq.bus, &rs);
-        } else if (rq.op == REQ_READ) {
-            uint8_t buf[32];
-            i2c_reg_read(rq.bus, rq.addr, rq.len, buf, &rs);
-            if (!rs.err) {
-                for (uint8_t i = 0; i < rs.count; ++i) {
-                    queue_add_blocking(&payload_queue, &buf[i]);
-                }
+    for (int p = 0; p < CMIS_PAGE_COUNT; ++p) {
+        // CMIS memory is 256 bytes: 0..127 is the lower page, 128..255 is the
+        // currently selected upper page. Register 0x7F selects which. There is no
+        // "base" byte to write -- writing one would land on a real register.
+        //
+        // Slot 0 of CMIS_CACHED_PAGES is lower page 0x00, the rest are upper
+        // pages, so only the latter need a page select.
+        bool lower = (p == 0);
+        if (!lower) {
+            // Selecting an upper page means WRITING register 0x7F, which needs a
+            // two-byte transfer: the first byte sets the pointer, the second is the
+            // value. A one-byte write only moves the pointer and selects nothing,
+            // which is why every upper page used to return page 0x00's data.
+            uint8_t sel[2] = { 0x7F, cmis_cached_pages[p] };
+            if (pio_i2c_write_blocking(bus_pio[bus], bus_sm[bus],
+                                       SFP_ADDR, sel, 2) < 0) {
+                return false;
             }
-        } else if (rq.op == REQ_OOB) {
-            oob_banks_t banks = { 0, 0 };
-            for (uint8_t bus = 8; bus <= 9; ++bus) {
-                for (uint8_t k = 0; k < 4; ++k) {
-                    uint8_t bank = engine_reg_read(bus, (uint8_t)(0x20 + k));
-                    if (bus == 8) {
-                        banks.lo |= ((uint32_t)bank) << (k * 8);
-                    } else {
-                        banks.hi |= ((uint32_t)bank) << (k * 8);
-                    }
-                }
-            }
-            queue_add_blocking(&oob_queue, &banks);
-            continue;
-        } else {
-            rs.err = 1;
         }
 
-        queue_add_blocking(&resp_queue, &rs);
+        // Read 128 bytes; the pointer auto-increments from where it is, and
+        // `pio_i2c_read_blocking` opens its own transaction so the pointer must be
+        // set to the window start first.
+        uint8_t start_reg = lower ? 0x00 : 0x80;
+        if (pio_i2c_write_blocking(bus_pio[bus], bus_sm[bus],
+                                   SFP_ADDR, &start_reg, 1) < 0) {
+            return false;
+        }
+        if (pio_i2c_read_blocking(bus_pio[bus], bus_sm[bus], SFP_ADDR,
+                                  work, CMIS_PAGE_BYTES) < 0) {
+            return false;
+        }
+        memcpy(dst + (slot * CMIS_PAGE_COUNT + p) * CMIS_PAGE_BYTES,
+               work, CMIS_PAGE_BYTES);
+    }
+    return true;
+}
+
+// Refresh every populated cage into the inactive buffer, then swap.
+// Enqueue the page reads for newly present cages. Non-blocking: the engine core's
+// loop services these across all eight buses at once.
+static uint64_t cmis_fill_target;   // cages this generation wants cached
+static uint32_t cmis_jobs_inflight;
+/// Incremented every engine-loop pass. If this stops, core 1 is not running and
+/// every scheduling symptom is a consequence rather than a cause.
+volatile uint32_t cmis_engine_loops;  // page jobs enqueued but not finished
+
+static void cmis_enqueue_refresh(uint64_t present) {
+    cmis_cached_ports &= present;              // gone cages are refetched if back
+    uint64_t newly = present & ~cmis_cached_ports;
+    cmis_fill_target = present;
+    // Fill the inactive buffer so a reader keeps seeing the current generation.
+    uint32_t inactive = (cmis_active_buf + 1u) & 1u;
+    for (int b = 0; b < SCHED_BUS_COUNT; ++b) {
+        sched_set_cache(&sched[b], cmis_cache[inactive]);
+    }
+
+    for (uint8_t slot = 0; slot < CMIS_PORTS; ++slot) {
+        if (((newly >> slot) & 1u) == 0) {
+            continue;
+        }
+        uint8_t bus = (uint8_t)(slot / 8);
+        if (bus >= SCHED_BUS_COUNT) {
+            continue;   // buses 8-9 are OOB only
+        }
+        uint8_t mux = (uint8_t)(slot % 8);
+
+        // The mux select lives inside the page job -- see build().
+        // One job per page, on the background list. One job is ~2.9 ms at 400 kHz,
+        // which is the preemption granularity for a control read.
+        for (uint8_t p = 0; p < SCHED_PAGES; ++p) {
+            sched_job_t job = {
+                .kind = JOB_PAGE_READ,
+                .addr = SFP_ADDR,
+                .reg = cmis_cached_pages[p],
+                .slot = slot,
+                .mux = mux,
+                .lower = (uint8_t)(p == 0),
+                .page_index = p,
+            };
+            if (sched_push(&sched[bus], 1, &job)) {
+                ++cmis_jobs_inflight;
+            }
+        }
+    }
+}
+
+// Publish the cache once every enqueued page job has drained, swapping the buffer
+// the host reads. Called every pass; nearly free when nothing is in flight.
+//
+// The swap waits for *all* jobs rather than publishing pages as they land: a
+// reader must see a complete generation, which is the point of two buffers.
+static void cmis_cache_commit(void) {
+    if (cmis_jobs_inflight == 0) {
+        return;
+    }
+    for (int b = 0; b < SCHED_BUS_COUNT; ++b) {
+        if (!sched_idle(&sched[b])) {
+            return;   // still working
+        }
+    }
+
+    cmis_cached_ports = cmis_fill_target;
+    cmis_generation++;
+    cmis_active_buf = (cmis_active_buf + 1u) & 1u;   // the atomic pingpong swap
+    cmis_jobs_inflight = 0;
+}
+
+static uint8_t engine_reg_read(uint8_t bus, uint8_t addr) {
+    return engine_reg_read_bank(bus, addr, 0x00);   // ModPrsL
+}
+
+static void core_engine(void) {
+    for (;;) {
+        // Service queued requests without blocking: a blocking remove would leave
+        // the cache-fill jobs unserviced for as long as the command core stayed
+        // quiet, which is most of the time.
+        req_t rq;
+        if (queue_try_remove(&req_queue, &rq)) {
+            resp_t rs;
+            memset(&rs, 0, sizeof(rs));
+            rs.op = rq.op;
+            rs.bus = rq.bus;
+
+            if (rq.op == REQ_SCAN) {
+                engine_scan(rq.bus, &rs);
+                queue_add_blocking(&resp_queue, &rs);
+            } else if (rq.op == REQ_READ) {
+                uint8_t buf[32];
+                i2c_reg_read(rq.bus, rq.addr, 0x00, rq.len, buf, &rs);
+                if (!rs.err) {
+                    for (uint8_t i = 0; i < rs.count; ++i) {
+                        queue_add_blocking(&payload_queue, &buf[i]);
+                    }
+                }
+                queue_add_blocking(&resp_queue, &rs);
+            } else if (rq.op == REQ_OOB) {
+                oob_banks_t banks = { 0, 0, 0, 0 };
+                for (uint8_t bus = 8; bus <= 9; ++bus) {
+                    for (uint8_t k = 0; k < 4; ++k) {
+                        uint8_t prs = engine_reg_read_bank(bus, (uint8_t)(0x20 + k), 0x00);
+                        uint8_t intr = engine_reg_read_bank(bus, (uint8_t)(0x20 + k), 0x01);
+                        if (bus == 8) {
+                            banks.prs_lo |= ((uint32_t)prs) << (k * 8);
+                            banks.int_lo |= ((uint32_t)intr) << (k * 8);
+                        } else {
+                            banks.prs_hi |= ((uint32_t)prs) << (k * 8);
+                            banks.int_hi |= ((uint32_t)intr) << (k * 8);
+                        }
+                    }
+                }
+                queue_add_blocking(&oob_queue, &banks);
+                uint64_t raw_prs = (uint64_t)banks.prs_lo | ((uint64_t)banks.prs_hi << 32);
+                cmis_enqueue_refresh(~raw_prs);
+            } else {
+                rs.err = 1;
+                queue_add_blocking(&resp_queue, &rs);
+            }
+        }
+
+        // Give every bus its turn. This is the parallelism: each call returns as
+        // soon as its FIFO or RX is not ready, so eight buses advance together
+        // instead of one blocking transfer at a time.
+        for (int b = 0; b < SCHED_BUS_COUNT; ++b) {
+            sched_step(&sched[b]);
+        }
+
+        cmis_cache_commit();
+        ++cmis_engine_loops;
     }
 }
 
@@ -380,14 +598,14 @@ static void dispatch(char *cmd) {
         // Report the shared state, and clear the dirty bits by reading them, which
         // is the spec's "clears on read" contract for usb_status_snapshot_t.
         uint64_t present = oob_shared.mod_prs_bitmap;
+        uint64_t ints = oob_shared.int_l_bitmap;
         uint64_t dirty = oob_shared.dirty_ports_bitmap;
         oob_shared.dirty_ports_bitmap = 0;
-        if (!oob_shared.dirty_ports_bitmap) {
-            gpio_put(OOB_HOST_INT_PIN, 0);   // nothing unread: release HOST_INT_N
-        }
-        printf("OOB irqs=%u present=%016llX dirty=%016llX\n",
+        gpio_put(OOB_HOST_INT_PIN, 0);   // nothing unread left: release HOST_INT_N
+        printf("OOB irqs=%u present=%016llX int_l=%016llX dirty=%016llX\n",
                (unsigned)oob_irq_count,
-               (unsigned long long)present, (unsigned long long)dirty);
+               (unsigned long long)present, (unsigned long long)ints,
+               (unsigned long long)dirty);
     } else if (strcmp(cmd, "HELP") == 0) {
         printf("commands: PING BUSES OOB SCAN <bus> READ <bus> <addr> <n> HELP\n");
     } else if (strcmp(cmd, "SCAN") == 0) {
@@ -463,25 +681,30 @@ static void oob_service(void) {
     req_t rq = { .op = REQ_OOB, .bus = (uint8_t)OOB_BUS };
     queue_add_blocking(&req_queue, &rq);
 
-    // Presence banks, one bit per cage, ModPrsL active low.
+    // ModPrsL and IntL banks, eight cages per expander bank.
     oob_banks_t got;
     queue_remove_blocking(&oob_queue, &got);
 
-    // ModPrsL is active LOW on the expander, but the shared bitmap is defined as
-    // 1 = present, so invert.
-    uint64_t present = ~((uint64_t)got.lo | ((uint64_t)got.hi << 32));
+    // Both expander signals are active LOW, but the shared bitmaps are defined as
+    // 1 = present / 1 = asserted, so invert on the way in.
+    uint64_t raw_prs = (uint64_t)got.prs_lo | ((uint64_t)got.prs_hi << 32);
+    uint64_t raw_int = (uint64_t)got.int_lo | ((uint64_t)got.int_hi << 32);
+    uint64_t present = ~raw_prs;
+    uint64_t asserting = ~raw_int;
+
     uint64_t changed = present ^ oob_shared.mod_prs_bitmap;
 
     oob_shared.mod_prs_bitmap = present;
+    oob_shared.int_l_bitmap = asserting;
+
     if (!oob_primed) {
-        // Power-on baseline: everything currently present is not a "change".
+        // Power-on baseline: whatever is already there is not a "change".
         oob_shared.dirty_ports_bitmap = 0;
         oob_primed = true;
         return;
     }
     if (changed) {
         oob_shared.dirty_ports_bitmap |= changed;
-        ++oob_shared.blackbox_count;
         // HOST_INT_N is level-triggered per spec section 1: assert it while there
         // is unread state, and let the host clear it by reading the snapshot.
         gpio_put(OOB_HOST_INT_PIN, 1);
@@ -559,6 +782,10 @@ int main(void) {
         sm_for[b] = slot;
     }
     pio_offset = offset_of[0];
+
+    for (int b = 0; b < SCHED_BUS_COUNT; ++b) {
+        sched_init(&sched[b], bus_pio[b], bus_sm[b]);
+    }
 
     // OOB interrupt inputs: pulled up, active LOW.
     gpio_init(OOB_INT0_PIN);
