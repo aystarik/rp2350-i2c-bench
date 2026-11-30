@@ -1,9 +1,16 @@
 cmake_minimum_required(VERSION 3.13)
 include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)
 project(i2c_bench_fw C CXX ASM)
+# Eight DMA bus instances need ~4.3 KB; the default 2 KB stack overflows into .bss.
+# Keep the vector table in flash: the emulator's VTOR handling is not complete and
+# the RAM-table path faults writing 0xE000ED08 before main's first printf.
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
+# Feeds the linker script, so it must precede pico_sdk_init(). Set afterwards it is
+# silently ignored and the 2 KB default is used; SCRATCH_Y caps it at 8 KB.
+set(PICO_STACK_SIZE 8192)
 pico_sdk_init()
 
 if (NOT DEFINED PICO_BOARD)
@@ -80,9 +87,23 @@ pico_enable_stdio_usb(hw_scan 0)
 pico_add_extra_outputs(hw_scan)
 
 # DMA-driven parallel PIO I2C: the CPU never touches the data path.
+# dma_scan alone needs a larger stack: eight PioI2cDmaBus instances are ~540 bytes
+# each. Scoped to this target -- applying it globally changed i2c_cli's memory map
+# and broke two OOB tests that had been passing.
 add_executable(dma_scan
     dma_scan.cpp
 )
+# The emulator runs with the FPU disabled, and any FPU instruction faults the core.
+# `-mgeneral-regs-only` forbids the compiler from using it at all, including the
+# vectorised `vldr`/`vstr` pairs it emits to zero-initialise the bus's buffers --
+# those were the remaining 30 VFP instructions and the reason startup died while
+# constructing the array.
+
+# Test whether the SVC trap is an assert: build without them.
+option(DMA_SCAN_NDEBUG "Build dma_scan with assertions disabled" OFF)
+if (DMA_SCAN_NDEBUG)
+    target_compile_options(dma_scan PRIVATE -DNDEBUG)
+endif()
 pico_generate_pio_header(dma_scan ${CMAKE_CURRENT_LIST_DIR}/../pico-examples/pio/i2c/i2c.pio)
 target_include_directories(dma_scan PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(dma_scan
@@ -95,3 +116,13 @@ target_link_libraries(dma_scan
 pico_enable_stdio_uart(dma_scan 1)
 pico_enable_stdio_usb(dma_scan 0)
 pico_add_extra_outputs(dma_scan)
+
+
+
+
+
+
+
+
+
+

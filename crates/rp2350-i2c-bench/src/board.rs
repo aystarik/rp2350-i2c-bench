@@ -410,6 +410,11 @@ impl Board {
                 *asserted = any;
             }
         }
+        // Publish the recomputed levels back to the field. Without this the
+        // stored `oob_irq_lines` keeps its construction-time value forever, so
+        // any reader (tests, trace, another fixture) sees "never asserted" even
+        // while the pad is being driven low.
+        self.oob_irq_lines = live.clone();
         for (gpio, asserted) in live {
             let bit = 1u32 << gpio;
             let prev_mask = self.emu.bus.gpio_external_mask;
@@ -610,6 +615,22 @@ pub fn spare_state_machines() -> Vec<PioSm> {
 ///
 /// That is 10 masters over 10 buses and 10 of the 12 available state machines,
 /// leaving two SMs spare on PIO2.
+/// The same board minus the eight benchmark PIO masters.
+///
+/// `standard_board` installs its own `I2cMaster` on PIO1/PIO2 state machines 0-3 so
+/// the harness can drive the bus itself. Firmware that configures those same SMs --
+/// which any real firmware does -- then fights the benchmark master for the bus, and
+/// the result is not a clean failure: the fixture's master keeps re-reading the SVC
+/// vector and the core never reaches `main`. Use this when the firmware is the
+/// master and the harness only observes.
+pub fn firmware_master_board() -> Board {
+    let mut board = Board::new(8, 2);
+    for bus in 8..10 {
+        board.add_master(bus, PioSm::new(PIO_BLOCK_I2C_HI, 0), 1_000_000);
+    }
+    board
+}
+
 pub fn standard_board() -> Board {
     let mut board = Board::new(8, 2);
     // Buses 0..8 are the real PIO I²C buses, using the spec's SM allocation.

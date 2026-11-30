@@ -545,6 +545,16 @@ static uint8_t engine_reg_read(uint8_t bus, uint8_t addr) {
 // Defined below, but core 1's setup needs them.
 static void oob_irq_handler(uint gpio, uint32_t events);
 static void oob_poll(void);
+static void oob_publish(void);
+
+// IO_IRQ_BANK0 handler.
+//
+// The SDK stores a `gpio_irq_callback_t` and leaves the NVIC handler to the
+// application. This walks the pins whose raw interrupt is latched, calls the
+// stored callback for each, then clears the latch. `gpio_irq_callback_t` is
+// `(gpio, event_mask)`, which is why an `irq_handler_t` (no arguments) cannot
+// stand in for it.
+static void gpio_irq_dispatch(void);
 
 // PIO interrupt handlers.
 //
@@ -556,7 +566,7 @@ static void pio_irq_handler(uint line);
 
 static void pio0_irq_handler(void) { pio_irq_handler(0); }
 static void pio1_irq_handler(void) { pio_irq_handler(1); }
-static void pio2_irq_handler(void) { pio_irq_handler(1); }
+static void pio2_irq_handler(void) { pio_irq_handler(2); }
 
 // Bus indices whose SM belongs to each (block, line). Filled at init.
 static uint8_t irq_bus[3][2][SCHED_BUS_COUNT];
@@ -605,6 +615,13 @@ static void core_engine(void) {
     // this core. Registering them from core 0 put two cores on
     // `PICO_SPINLOCK_ID_IRQ` during startup and left core 1 blocked before its
     // loop -- `irq_installed` never incremented.
+    // `gpio_set_irq_enabled` asserts `irq_has_handler(IO_IRQ_BANK0)`, and
+    // `gpio_set_irq_callback` only stores a callback -- it does not install the
+    // NVIC handler. Without this the assert aborts the call and `PROC0_INTE` is
+    // never written, so no GPIO edge can ever reach the core: measured as
+    // PROC0_INTE3 = 0 with INTR3 showing the level bits but no edge bit.
+    irq_set_exclusive_handler(IO_IRQ_BANK0, &gpio_irq_dispatch);
+    irq_set_enabled(IO_IRQ_BANK0, true);
     gpio_set_irq_enabled_with_callback(OOB_INT0_PIN, GPIO_IRQ_EDGE_FALL,
                                        true, &oob_irq_handler);
     gpio_set_irq_enabled(OOB_INT1_PIN, GPIO_IRQ_EDGE_FALL, true);
@@ -898,6 +915,17 @@ static volatile bool oob_pending;
 volatile uint32_t oob_irq_entries;
 volatile uint32_t main_loops;
 
+static void gpio_irq_dispatch(void) {
+    for (uint pin = 0; pin < 48; ++pin) {
+        uint32_t events = 0;
+        if (gpio_get_irq_event_mask(pin) != 0) {
+            events = gpio_get_irq_event_mask(pin);
+            gpio_acknowledge_irq(pin, events);
+            oob_irq_handler(pin, events);
+        }
+    }
+}
+
 static void oob_irq_handler(uint gpio, uint32_t events) {
     (void)events;
     // Clear this pin's raw interrupt. INTR is sticky and only cleared by writing 1,
@@ -905,6 +933,22 @@ static void oob_irq_handler(uint gpio, uint32_t events) {
     // forever (observed: core 0 stuck in the shared-handler chain with IPSR 37).
     gpio_acknowledge_irq(gpio, GPIO_IRQ_EDGE_FALL);
     oob_pending = true;
+}
+
+/// Publish presence and INT state unconditionally.
+///
+/// The spec calls for this at boot: "With auto-increment enabled (AI=1), Core 1
+/// reads all 64 ModPrsL and IntL states across all 8 chips in 16 bytes". A plain
+/// bulk read, not an edge.
+///
+/// This matters because ModPrsL and IntL are active LOW, so a populated cage
+/// holds its line low from power-on. A falling-edge trigger sees no transition and
+/// never fires, which left `oob_pending` false and the bitmaps at zero for cages
+/// that were present all along.
+static void oob_publish(void) {
+    ++oob_irq_count;
+    oob_service();
+    gpio_put(OOB_HOST_INT_PIN, 1);   // tell the host something changed
 }
 
 static void oob_poll(void) {
@@ -918,9 +962,7 @@ static void oob_poll(void) {
     if (!int0 && !int1) {
         return;
     }
-    ++oob_irq_count;
-    oob_service();
-    gpio_put(OOB_HOST_INT_PIN, 1);   // tell the host something changed
+    oob_publish();
 }
 
 int main(void) {
