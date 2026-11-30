@@ -1,0 +1,10 @@
+[package]
+name = "rp2350-i2c-bench"
+description = "Testbench for the RP2350B 64-port transceiver aggregator: open-drain PIO I2C bus models, TCA9548A muxes, transceivers, PCA9698 OOB expanders."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rp2350-emu = { workspace = true }

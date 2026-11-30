@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["crates/rp2350-i2c-bench"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
+
+[workspace.dependencies]
+rp2350-emu = "0.2.6"
+
+# The emulator core is hot; build dependencies optimised even in dev/test so
+# PIO stepping is fast enough for whole-bus scenarios.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+debug = 1
