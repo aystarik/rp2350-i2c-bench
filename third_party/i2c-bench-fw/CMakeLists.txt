@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.13)
-include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)
+
+if (NOT DEFINED PICO_SDK_PATH)
+    if (DEFINED ENV{PICO_SDK_PATH})
+        set(PICO_SDK_PATH "$ENV{PICO_SDK_PATH}")
+    else()
+        message(FATAL_ERROR "Set PICO_SDK_PATH or pass -DPICO_SDK_PATH=<pico-sdk>")
+    endif()
+endif()
+
+include(${PICO_SDK_PATH}/external/pico_sdk_import.cmake)
 project(i2c_bench_fw C CXX ASM)
 # Eight DMA bus instances need ~4.3 KB; the default 2 KB stack overflows into .bss.
 # Keep the vector table in flash: the emulator's VTOR handling is not complete and

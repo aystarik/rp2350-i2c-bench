@@ -1,482 +1,239 @@
-RP2350B 64-Port Optical Transceiver & JTAG Aggregator
-Hardware, Dual-Core RTOS Firmware, 520 KB SRAM Map, USB Protocol & Linux Integration Specification
+    RP2350B 64-Port Optical Transceiver & JTAG Aggregator
+    Hardware, Dual-Core RTOS Firmware, OOB Sideband & Linux Host Architecture
 
-Target MCU: Raspberry Pi RP2350B
-(QFN-80, 48 GPIO)
+    Document Rev 1.5 | Baseline: *SFP (SFP / QSFP28 / QSFP-DD) | Delta Option: OSFP (TI ADS7138) | Host: Linux
 
-Scope: 64× QSFP28/QSFP-DD/
-OSFP + JTAG
 
-Host OS: Linux (User-Space
-Daemon)
 
-Revision:
-1.3
+1. System Overview & Design Philosophy
+This specification defines an RP2350B-based management controller aggregating 64 high-speed optical transceivers
+(100G/400G/800G), ~320 out-of-band (OOB) sideband signals, and a hardware JTAG interface over a single USB Full-
+Speed (12 Mbps) link to a Linux host.
+Because *SFP cages (SFP+, QSFP28, QSFP-DD) and OSFP cages are rarely mixed on the same switch faceplate, this
+document defines the Baseline *SFP Architecture (using pure digital I2C GPIO expanders) as the primary design, followed
+by a dedicated OSFP Variant Delta Section (Section 5) detailing the exact OOB hardware and firmware changes required
+when targeting OSFP cages.
+  • Deterministic Dual-Core Isolation: Core 0 handles USB protocol and CMSIS-DAP JTAG framing; Core 1 executes real-
+    time I2C polling, OOB interrupt servicing, and DMA transfers.
+  • Zero Bus Contention: 8 parallel PIO I2C state machines scan transceiver EEPROM/CMIS registers ( 0x50 ) via 8×
+    TCA9548A muxes, while hardware I2C0 and I2C1 run at 1 MHz Fm+ exclusively for OOB sideband chips.
+  • Zero-Round-Trip USB Telemetry: Core 1 maintains a double-buffered SRAM shadow cache streamed via USB Vendor
+    Bulk transfers, paired with an active-low level-triggered HOST_INT_N doorbell GPIO.
 
-1. System Overview & Architectural Goals
-This specification defines the complete system architecture for aggregating 64 high-speed optical transceivers (100G/
-400G/800G), ~320 out-of-band (OOB) control/status GPIOs, and a hardware JTAG master onto a single RP2350B
-microcontroller connected to a Linux host via USB Full-Speed (12 Mbps).
-• Deterministic Dual-Core Isolation: Core 0 handles USB protocol framing and CMSIS-DAP JTAG traffic; Core 1 runs
-a real-time DMA-driven PIO/I2C polling and interrupt engine with zero USB stack interference.
-• Contention-Free Bus Topology: 8 parallel PIO I2C state machines access transceiver EEPROM/CMIS registers
-concurrently through 8× TCA9548A muxes, while two dedicated 1 MHz hardware I2C controllers manage 8×
-PCA9698 40-bit GPIO expanders.
-• Zero-Round-Trip Telemetry: A double-buffered SRAM shadow cache (~98 KB across 6 CMIS pages) paired with a
-custom USB Vendor Bulk ( 0xFF ) interface and out-of-band level-triggered host interrupt ( HOST_INT_N ) eliminates
-per-port USB polling latency.
-• Factory & Field USB Programmability: Leverages the RP2350B permanent Boot ROM USB bootloader alongside
-host-controlled RUN / QSPI_SS recovery lines for unbrickable firmware loading.
+2. RP2350B Dual-Core & RTOS Architecture
+Deploy either Raspberry Pi's official FreeRTOS SMP port ( RP2350_ARM_NTZ ) with strict core affinity pinning
+( vTaskCoreAffinitySet ), or Rust's embassy-rp with dual single-core executors ( spawn_core1 ) bridged by hardware-
+spinlock channels ( CriticalSectionRawMutex ).
 
-2. Dual-Core RTOS Partitioning
-The firmware supports either C/C++ (Pico SDK + Raspberry Pi FreeRTOS SMP port) with strict core affinity pinning
-( vTaskCoreAffinitySet ) or Rust ( embassy-rp ) with dual single-core async executors ( spawn_core1 ) bridged by
-hardware-spinlock channels ( CriticalSectionRawMutex ).
-Core
+ Core          Role                        Peripherals Owned                       Primary Responsibilities
 
-Subsystem Role
+ Core 0        USB & Host Interface        USBCTRL ( USB0 )                        Runs TinyUSB / embassy-usb , serves Bulk
+                                                                                   shadow-memory dumps, queues pass-through
+                                                                                   I2C/OOB commands, and services the
+                                                                                   CMSIS-DAP JTAG endpoint.
 
-Owned Hardware
+ Core 1        Hardware Abstraction &      PIO0 , PIO1 , PIO2 , I2C0 , I2C1 ,      Services OOB hardware interrupts, polls
+               Polling Engine              DMA                                     populated transceiver CMIS/SFF-8636 pages
+                                                                                   across 8 parallel PIO I2C buses, updates
+                                                                                   SRAM shadow buffers, and drives
+                                                                                   HOST_INT_N .
 
-Primary Responsibilities
 
-Core 0
+  Core Isolation Rules: (1) Initialize USB inside Core 0's task and PIO / I2C inside Core 1's task so NVIC IRQs bind to the
+  owning core. (2) Never invoke TinyUSB APIs from Core 1; pass data via lock-free queues and atomic double-buffer swaps. (3)
+  Skip unpopulated ports using mod_prs_bitmap to maximize I2C scan rates.
 
-USB Device & Host
-Interface
 
-USBCTRL ( USB0 )
+3. Shared Peripheral & Transceiver I2C Topology (RP2350B — 48 GPIOs)
+The RP2350B (QFN-80) provides 48 GPIOs, accommodating JTAG, 8 parallel PIO I2C masters, 2 hardware I2C controllers,
+and system interrupts. Keep PIO0 – PIO2 pins inside GPIO0 – GPIO31 to honor each PIO block's 32-pin GPIOBASE window.
 
-Executes TinyUSB / embassy-usb
-stack, streams Bulk shadow dumps,
-forwards pass-through I2C/GPIO
-commands, handles USB bootloader
-reboot requests, and bridges CMSISDAP JTAG packets.
 
-Core 1
 
-Real-Time Hardware &
-DMA Engine
 
-PIO0 , PIO1 , PIO2 , I2C0 , I2C1 ,
-DMA
+RP2350B 64-Port Optical Transceiver & JTAG Aggregator — Rev 1.5                                                      Page 1 of 4
+ RP2350B Block           Function                     Pin Count     Connected Hardware
 
-Services PCA9698 interrupts, executes
-8-way parallel PIO I2C transceiver scans,
-updates double-buffered SRAM shadow
-tables, runs parallel CDB firmware
-flashes, logs black-box events, and
-drives HOST_INT_N .
+  PIO0 (4 SMs)           JTAG Master                  4–5 pins      Switch ASIC / FPGA / CPLD JTAG chain ( TCK , TMS ,
+                                                                    TDI , TDO , TRST_N ).
 
-Core Isolation Rules: (1) Initialize USB inside Core 0's startup task and PIO / I2C inside Core 1's startup task so NVIC
-IRQs route exclusively to their owning core. (2) Never invoke TinyUSB APIs from Core 1. (3) Core 1 skips I2C polling on any
-port whose mod_prs_bitmap bit is 0 (unplugged).
+  PIO1 (4 SMs)           4× Parallel I2C Masters      8 pins        4× TCA9548A 8-channel I2C muxes → Transceiver Ports
+                                                                    0–31 ( 0x50 ).
 
-3. Hardware & Peripheral Allocation (RP2350B — 48 GPIOs)
-The RP2350B (QFN-80) package provides 48 GPIOs, accommodating 8 parallel PIO I2C buses, 2 hardware I2C
-controllers, JTAG, bootloader strapping, and interrupt lines.
+  PIO2 (4 SMs)           4× Parallel I2C Masters      8 pins        4× TCA9548A 8-channel I2C muxes → Transceiver Ports
+                                                                    32–63 ( 0x50 ).
 
-RP2350B 64-Port Optical Transceiver & JTAG Aggregator — Rev 1.3
+  I2C0 (HW)              1 MHz Fm+ Master             2 pins        Ports 0–31 OOB sideband devices (4× PCA9698 in *SFP
+                                                                    baseline).
 
-Page 1 of 6
+  I2C1 (HW)              1 MHz Fm+ Master             2 pins        Ports 32–63 OOB sideband devices (4× PCA9698 in *SFP
+                                                                    baseline).
 
-RP2350 Block
+ System GPIOs            Sideband & IRQs              4 pins        OOB_INT0_N (Ports 0–31), OOB_INT1_N (Ports 32–63),
+                                                                    OOB_RST_N , HOST_INT_N .
 
-Peripheral Mode
 
-GPIOs
+  • Parallel Scan Performance: 8 DMA-fed PIO I2C state machines read 8 transceivers concurrently across the 8
+     TCA9548A muxes, completing a full 64-port sweep in 8 parallel bursts (~2.5 ms at 400 kHz, ~1.0 ms at 1 MHz) while
+    isolating DSP clock-stretching per bus.
+  • Open-Drain Pull-Ups: Disable RP2350B internal pulls on PIO I2C pins; fit external 2.2 kΩ–4.7 kΩ pull-ups to 3.3V on
+    every SDA/SCL segment.
 
-Connected Switch Hardware
+4. Baseline Design: *SFP OOB Handling (SFP / QSFP28 / QSFP-DD)
+In the *SFP Baseline, every port exposes 5 standard 3.3V digital OOB pins (320 pins total). Deploy 8× NXP PCA9698 (40-bit
+1 MHz I2C GPIO expanders)—4 chips on I2C0 ( 0x20 – 0x23 , Ports 0–31) and 4 chips on I2C1 ( 0x20 – 0x23 , Ports 32–
+63). Align each PCA9698 1-to-1 with an 8-port TCA9548A mux and group signals by type across its five 8-bit banks:
 
-PIO0 (4 SMs)
+ PCA9698 Bank            *SFP Signal (8 Ports)          Direction   IRQ Mask          Electrical & Firmware Behavior
 
-Hardware JTAG Master
+ Bank 0 ( IO0_0..7 )     ModPrsL (Present)              Input       0x00 (On)         Active-LOW; 4.7 kΩ pull-up. 1-byte read
+                                                                                      updates 8 bits of mod_prs_bitmap .
 
-4–5 pins
+ Bank 1 ( IO1_0..7 )     IntL (Interrupt)               Input       0x00 (On)         Active-LOW; 4.7 kΩ pull-up. 1-byte read
+                                                                                      updates 8 bits of int_l_bitmap .
 
-Switch ASIC / FPGA / CPLD JTAG chain ( TCK , TMS ,
-TDI , TDO , optional TRST_N ).
+ Bank 2 ( IO2_0..7 )     ResetL (Reset)                 Output      0xFF (Off)        Active-LOW; 10 kΩ external pull-down
+                                                                                      holds modules in reset at power-on.
 
-PIO1 (4 SMs)
+ Bank 3 ( IO3_0..7 )     LPMode (Low Power)             Output      0xFF (Off)        Active-HIGH; 10 kΩ external pull-up
+                                                                                      caps cages at ≤1.5W on boot.
 
-4× Parallel PIO I2C
-Masters
+ Bank 4 ( IO4_0..7 )     ModSelL (Select)               Output      0xFF (Off)        Active-LOW; held 0x00 (or tied to GND
+                                                                                      on PCB to reuse Bank 4 for LEDs).
 
-8 pins
 
-4× TCA9548A 8-channel I2C muxes → Transceiver Ports
-0–31 (address 0x50 ).
+With auto-increment enabled ( AI = 1 ), Core 1 reads all 64 ModPrsL and IntL inputs across all 8 expanders in 16 bytes
+of 1 MHz I2C traffic (~200 μs) only when OOB_INT0_N or OOB_INT1_N asserts LOW.
 
-PIO2 (4 SMs)
+5. Variant Delta: Modifying the Design for OSFP
 
-4× Parallel PIO I2C
-Masters
+    OSFP VARIANT DELTA    Summary of Changes from *SFP Baseline
+   OSFP transceivers eliminate separate digital OOB pins and multiplex four functions onto two bidirectional multi-level
+   analog lines per port ( LPWn/PRSn and INT/RSTn = 128 analog lines for 64 ports) while dropping ModSelL . Keep
+   Sections 2, 3, 6, 7, and 8 identical and apply only the following hardware and firmware substitutions:
 
-8 pins
 
-4× TCA9548A 8-channel I2C muxes → Transceiver Ports
-32–63 (address 0x50 ).
 
-I2C0 (HW)
 
-1 MHz Fm+ Hardware I2C
+RP2350B 64-Port Optical Transceiver & JTAG Aggregator — Rev 1.5                                                     Page 2 of 4
+5.1 Hardware Substitution on I2C0 & I2C1 (Replace 4× PCA9698 with 16× TI ADS7138)
+  • Remove 4× PCA9698 (Inputs): Replace the 4 expanders previously used for ModPrsL / IntL sensing with 16× TI
+    ADS7138 (8-channel, 12-bit I2C ADCs with autonomous sequencers and programmable Digital Window Comparators)—
+    placing 8× ADS7138 ( 0x10 – 0x17 ) on I2C0 (Ports 0–31) and 8× ADS7138 ( 0x10 – 0x17 ) on I2C1 (Ports 32–63).
+  • Retain 4× PCA9698 (Outputs Only): Keep 2× PCA9698 ( 0x20 – 0x21 ) on I2C0 and 2× PCA9698 ( 0x20 – 0x21 ) on
+    I2C1 (160 output pins total) to drive open-drain FETs for 64× RSTn_DRV and 64× LPWn_DRV (with 32 spare outputs for
+    TCA9548A mux resets or status LEDs).
+  • Interrupt Wiring: Wire-OR the open-drain ALERT pins of each 8-chip ADS7138 group into the existing OOB_INT0_N and
+     OOB_INT1_N RP2350B GPIOs (no extra RP2350B pins needed).
 
-2 pins
+5.2 OSFP Multi-Level Analog Mapping & Firmware Adjustments
 
-4× PCA9698 ( 0x20 – 0x23 ) → Ports 0–31 OOB GPIOs
-(160 I/O pins).
+ OSFP Pin                Hardware Connection            ADS7138 Window Comparator & Core 1 Firmware Delta
 
-I2C1 (HW)
+  LPWn/PRSn              ADS7138 Even Ch                OSFP uses 4 voltage zones depending on whether host drives LPWn High
+ (64 lines)              ( AIN0,2,4,6 ) + Open-         or Low. Configure ADS7138 High/Low DWC thresholds per channel;
+                         Drain FET from PCA9698         whenever Core 1 toggles LPWn_DRV for port N, immediately update that
+                         LPWn_DRV                       channel's DWC threshold pair in the ADS7138 .
 
-1 MHz Fm+ Hardware I2C
+  INT/RSTn               ADS7138 Odd Ch                 Idle ≈ 3.3V, Module INT ≈ 1.65V, Host RSTn ≈ 0V. Set DWC window to
+ (64 lines)              ( AIN1,3,5,7 ) + Open-          [2.1V, 3.6V] so module INT trips ALERT . Mask that channel's DWC
+                         Drain FET from PCA9698         alert in firmware while holding RSTn_DRV asserted LOW.
+                         RSTn_DRV
 
-2 pins
+ Optional mV             SRAM Diagnostic Buffer (2      Optionally read raw 12-bit ADS7138 conversion registers via USB opcode
+ Telemetry               KB)                             0x08 ( GET_OOB_MV ) to inspect exact OOB pin voltages for transceiver
+                                                        fault debugging.
 
-4× PCA9698 ( 0x20 – 0x23 ) → Ports 32–63 OOB
-GPIOs (160 I/O pins).
 
-System GPIOs
+6. 520 KB SRAM Memory Map & CMIS Shadow Cache
+The RP2350B provides 520 KB of internal SRAM across 10 independent banks, enabling conflict-free simultaneous access
+by Core 0, Core 1, and DMA channels:
 
-Interrupts & Expander
-Reset
+ SRAM Region                             Size              Purpose & Concurrency Strategy
 
-4 pins
+ Firmware & RTOS Stacks                  ~64 KB            Core 0/1 task stacks, TinyUSB/Embassy state, and driver control
+                                                           structures.
 
-PCA9698_INT0_N (Ports 0–31), PCA9698_INT1_N
-(Ports 32–63), PCA9698_RST_N , HOST_INT_N .
+ Double-Buffered CMIS Cache              ~98 KB            6 pages × 128 B × 64 ports × 2 buffers: Lower 0x00 (DOM), Upper
+                                                            0x00 (ID), 0x01 (capabilities), 0x02 (thresholds), 0x10 (lane ctrl),
+                                                            0x11 (lane status).
 
-• PIO GPIOBASE Window Rule: Each RP2350 PIO block addresses a 32-pin window ( GPIO 0–31 or GPIO 16–47 ).
-Keep all PIO0 JTAG pins within GPIO 0–31 , and group PIO1 / PIO2 SDA/SCL pairs cleanly inside one 32-pin bank.
-• Open-Drain Pull-Ups & Clock Stretching: Disable internal pulls on PIO I2C pins and install external 2.2 kΩ–4.7 kΩ
-pull-ups to 3.3V. Each PIO state machine handles 400G/800G transceiver DSP clock stretching ( wait 1 pin, 1 on
-SCL) independently without stalling parallel buses.
-• Scan Latency: Driven by RP2350 DMA channels, all 8 PIO I2C state machines poll 8 ports simultaneously,
-completing a full 64-port sweep in 8 parallel bursts (~2.5 ms at 400 kHz, ~1 ms at 1 MHz).
+ CDB Firmware Staging                    128 KB            Receives transceiver firmware blocks over USB Bulk; Core 1 flashes up to
+                                                           64 modules in parallel across the 8 PIO I2C buses.
 
-RP2350B 64-Port Optical Transceiver & JTAG Aggregator — Rev 1.3
+ Black-Box Event Ring Log                64 KB             Placed in a .noinit SRAM bank (survives soft resets); logs 4,096 μs-
+                                                           timestamped hot-plug, IntL , and I2C fault events.
 
-Page 2 of 6
+ JTAG Streaming FIFO                     64 KB             Decouples USB packet jitter from DMA-fed PIO0 JTAG vector playback.
 
-4. Transceiver OOB Pin Assignment to PCA9698 Expanders
-Each of the 8× NXP PCA9698 (40-bit) expanders is assigned 1-to-1 with an 8-port group ( Ports 8k .. 8k+7 ,
-matching TCA9548A #k and PIO I2C bus #k). Rather than grouping 5 pins per port, signals are grouped by signal type
-across each 8-bit bank so single-byte reads and writes map directly to 64-bit host bitmaps with zero bit-shuffling.
-PCA9698
-Bank
+ DMA Descriptors & Headroom              ~102 KB           Pre-built PIO I2C DMA chains, 64-byte status bitmaps, (optional 2 KB
+                                                           OSFP OOB mV cache), and future protocol headroom.
 
-Electrical & Power-Sequencing
-Design
 
-Transceiver Signal
+7. USB Composite Protocol & Linux Host Integration
 
-Dir
+7.1 USB Endpoints & Binary Command Framing
+Enumerate as a USB Composite Device combining Interface 0 (Custom Vendor Bulk 0xFF ) and Interface 1 (CMSIS-DAP
+v2 JTAG Bulk):
 
-Boot State
 
-MSK Reg
 
-Bank 0
-( IO0_0..7 )
 
-ModPrsL (Present)
+RP2350B 64-Port Optical Transceiver & JTAG Aggregator — Rev 1.5                                                           Page 3 of 4
+ Endpoint             Type                 Function
 
-Input
+ EP0                  Control (64 B)       Fast atomic single-port OOB control ( ResetL / LPMode ) and Boot ROM reboot ( 0x07 ).
 
-Hi-Z Input
+ EP1 OUT / IN         Bulk (64 B)          Command requests and bulk data dumps (64 B status snapshot, 8 KB–49 KB CMIS cache
+                                           dumps, CDB staging writes, black-box log reads).
 
-0x00
-(IRQ)
+ EP2 IN               Interrupt (64 B)     Optional 1 ms fallback event push if sideband HOST_INT_N GPIO is not routed.
 
-Active-LOW. External 4.7 kΩ–10 kΩ
-pull-up to 3.3V per cage; module
-grounds pin when inserted.
+ EP3 OUT / IN         Bulk (64 B)          CMSIS-DAP v2 JTAG interface for OpenOCD / UrJTAG bitstream and boundary-scan
+                                           operations.
 
-Bank 1
-( IO1_0..7 )
 
-IntL (Interrupt)
+  // Host Command Header (EP1 OUT — 8 Bytes)
+  typedef struct __attribute__((packed)) {
+      uint8_t opcode;       // 0x01=GET_STATUS, 0x02=DUMP_SHADOW, 0x03=SET_OOB, 0x04=I2C_XFER,
+                            // 0x05=READ_BLACKBOX, 0x06=CDB_STAGE, 0x07=REBOOT_BOOTSEL,
+  0x08=GET_OOB_MV(OSFP)
+      uint8_t port_id;      // 0..63, or 0xFF for all 64 ports
+      uint8_t page;         // CMIS/SFF-8636 page (0x00, 0x01, 0x02, 0x10, 0x11)
+      uint8_t offset;       // Register byte offset (0..255)
+      uint16_t length;      // Transfer length (e.g., 64, 128, 8192, 49152)
+      uint16_t seq_num;     // Request sequence tag echoed in response
+  } usb_cmd_hdr_t;
 
-Input
 
-Hi-Z Input
+7.2 Out-of-Band Host Interrupt & Linux User-Space Daemon
+  • Level-Triggered HOST_INT_N : Core 1 drives HOST_INT_N LOW (through a 3.3V-to-1.8V level shifter such as
+     SN74LVC1T45 if required by the host SoC) whenever dirty_ports_bitmap != 0 , releasing it HIGH only after Linux
+    reads GET_STATUS ( 0x01 ).
+  • udev Rule ( /etc/udev/rules.d/99-rp2350-qsfp.rules ): Grants non-root access, creates /dev/qsfp_agg0 ,
+    disables USB autosuspend, and covers the factory PICOBOOT interface:
 
-0x00
-(IRQ)
+     SUBSYSTEM=="usb", ATTR{idVendor}=="cafe", ATTR{idProduct}=="4001", MODE="0660", GROUP="netadmin",
+     SYMLINK+="qsfp_agg0", TEST=="power/control", ATTR{power/control}="on"
+     SUBSYSTEM=="usb", ATTR{idVendor}=="2e8a", ATTR{idProduct}=="000f", MODE="0660", GROUP="netadmin"
 
-Active-LOW open-drain output from
-transceiver. External 4.7 kΩ–10 kΩ
-pull-up to 3.3V per cage.
 
-Bank 2
-( IO2_0..7 )
+  • epoll + /dev/shm IPC: A user-space daemon monitors HOST_INT_N via libgpiod v2 alongside async libusb / rusb
+    transfers and maps the shadow cache into /dev/shm/qsfp_shadow for lock-free reads by SONiC platformd , SNMP/
+    gNMI, and CLI tools.
 
-ResetL (Reset)
+8. Factory Flashing & Unbrickable USB Recovery
+  • Blank-Flash Bring-Up: A factory-fresh RP2350B with empty QSPI flash automatically enters its permanent Boot ROM
+    USB bootloader ( VID: 0x2E8A, PID: 0x000F ). Flash from Linux via picotool load -f firmware.uf2 -x .
+  • PCB Bootstrap & Clocking: Fit an external 12 MHz crystal (required by the USB Boot ROM PLL) and 27 Ω series
+    resistors on USB_DP / USB_DM .
+  • Unbrickable Host Recovery: Wire two open-drain host/BMC GPIOs to the RP2350B's RUN pin and QSPI_SS (via a 1
+    kΩ series resistor). Pulling QSPI_SS LOW while toggling RUN forces Boot ROM USB mode even if corrupt flash
+    firmware hangs before USB enumeration. For normal field updates, send opcode 0x07 to invoke
+     reset_usb_boot(0, 0) .
 
-Output
 
-LOW
-( 0x00 )
 
-0xFF
-(Mask)
 
-Active-LOW. External 10 kΩ pulldown holds modules in reset at
-power-on until rails stabilize.
-
-Bank 3
-( IO3_0..7 )
-
-LPMode (Low Power)
-
-Output
-
-HIGH
-( 0xFF )
-
-0xFF
-(Mask)
-
-Active-HIGH. External 10 kΩ pull-up
-caps all cages at ≤1.5W–3.5W on
-boot until host authorizes high power.
-
-Bank 4
-( IO4_0..7 )
-
-ModSelL (Select)
-
-Output
-
-LOW
-( 0x00 )
-
-0xFF
-(Mask)
-
-Active-LOW. Held LOW ( 0x00 ) or
-tied to GND on PCB (since
-TCA9548A isolates every I2C bus),
-freeing Bank 4 for port fault LEDs or
-cage 3.3V PGOOD inputs.
-
-Thermal & Inrush Protection: At power-on (while PCA9698_RST_N is asserted), external pull-downs on ResetL and
-pull-ups on LPMode hold all 64 cages in low-power reset, preventing a 64 × 15W = 960W inrush/thermal surge before the
-Linux host thermal daemon initializes. With auto-increment enabled ( AI=1 ), Core 1 reads all 64 ModPrsL and IntL
-states across all 8 chips in 16 bytes (~200 μs at 1 MHz).
-
-5. 520 KB SRAM Memory Architecture
-The RP2350 provides 520 KB of internal SRAM across 10 independent banks, allowing simultaneous single-cycle
-access by Core 0, Core 1, and DMA controllers without bus-fabric stalls.
-
-RP2350B 64-Port Optical Transceiver & JTAG Aggregator — Rev 1.3
-
-Page 3 of 6
-
-SRAM Region
-
-Allocation
-
-Architectural Function & Performance Benefit
-
-Double-Buffered CMIS /
-SFF-8636 Shadow Cache
-
-~98 KB
-(49 KB × 2)
-
-Caches 6 key pages across all 64 ports (6 × 128 B × 64 = 49,152 B per
-buffer): Lower Page 0x00 (DOM), Upper Page 0x00 (Identity), Page
-0x01 (Capabilities), Page 0x02 (Alarm Thresholds), Page 0x10 (Lane
-Control), and Page 0x11 (PAM4/Coherent Lane Status). Atomic pingpong swap eliminates mutex stalls during USB Bulk reads.
-
-Transceiver CDB Firmware
-Staging Buffer
-
-128 KB
-
-Receives optical transceiver firmware images in fast USB Bulk bursts from
-Linux; Core 1 then executes parallel CMIS Command Data Block (CDB)
-upgrades across all 8 PIO I2C buses simultaneously, cutting 64-port
-firmware upgrade times from >15 minutes to <30 seconds.
-
-Black-Box Event & Fault Ring
-Buffer
-
-64 KB
-
-Placed in a non-zero-init ( .uninit ) SRAM bank surviving soft resets.
-Records 4,096 microsecond-timestamped events (16 B/entry:
-ModPrsL , IntL , DOM threshold trips, I2C NACKs) to diagnose transient
-400G/800G link flaps between host polls.
-
-JTAG Bitstream Streaming
-FIFO
-
-64 KB
-
-Decouples USB Full-Speed packet jitter from PIO0 JTAG clock
-generation, enabling smooth DMA-fed SVF/XSVF playback for switch ASIC/
-FPGA configuration.
-
-Firmware Stacks, USB & DMA
-Descriptors
-
-~96 KB
-
-Core 0/1 RTOS task stacks, TinyUSB/Embassy buffers, and pre-built PIO
-I2C DMA scatter-gather command chains pinned to dedicated SRAM
-banks.
-
-Unallocated Headroom
-
-~70 KB
-
-Reserved for extra CMIS bank caching (e.g., coherent DSP diagnostics on
-Pages 0x20–0x2F ).
-
-RP2350B 64-Port Optical Transceiver & JTAG Aggregator — Rev 1.3
-
-Page 4 of 6
-
-6. USB Composite Endpoints & Binary Protocol
-The RP2350B enumerates as a USB Composite Device combining Interface 0 (Custom Vendor Class 0xFF ) and
-Interface 1 (CMSIS-DAP v2 JTAG):
-Endpoint
-
-Transfer Type
-
-Max Pkt
-
-Protocol Function
-
-EP0
-
-Control
-
-64 B
-
-Atomic single-port GPIO writes ( ResetL , LPMode ), board soft reset,
-and USB BOOTSEL entry.
-
-EP1 OUT
-
-Bulk
-
-64 B
-
-Host commands: shadow dumps, batch GPIO writes, pass-through I2C,
-black-box read, CDB firmware chunks.
-
-EP1 IN
-
-Bulk
-
-64 B
-
-Device responses: 64 B status snapshot, 8 KB/49 KB shadow dumps,
-black-box log dumps, I2C read payloads.
-
-EP2 IN
-
-Interrupt
-
-64 B
-
-Optional 1 ms fallback event notification if sideband HOST_INT_N GPIO
-is not connected.
-
-EP3 OUT/IN
-
-Bulk
-
-64 B
-
-CMSIS-DAP v2 JTAG transport for OpenOCD / UrJTAG.
-
-// Host Command Header (EP1 OUT — 8 Bytes)
-typedef struct __attribute__((packed)) {
-uint8_t opcode;
-// 0x01=GET_STATUS, 0x02=DUMP_SHADOW, 0x03=SET_GPIO,
-// 0x04=I2C_XFER, 0x05=READ_BLACKBOX, 0x06=CDB_STAGE_WRITE, 0x07=REBOOT_BOOTSEL
-uint8_t port_id;
-// 0..63, or 0xFF for all 64 ports
-uint8_t page;
-// CMIS/SFF-8636 page (0x00, 0x01, 0x02, 0x10, 0x11, or 0xFF=all cached)
-uint8_t offset;
-// Register offset (0..255) or CDB sub-command
-uint16_t length;
-// Transfer byte length (64, 128, 8192, 49152, etc.)
-uint16_t seq_num;
-// Sequence tag echoed in response
-} usb_cmd_hdr_t;
-// Fast Status Snapshot Response (EP1 IN — 64 Bytes)
-typedef struct __attribute__((packed)) {
-uint16_t seq_num;
-uint16_t active_buf_id;
-uint64_t mod_prs_bitmap;
-// Bit 0..63: 1 = Module Present
-uint64_t int_l_bitmap;
-// Bit 0..63: 1 = Module Interrupt Asserted
-uint64_t reset_l_bitmap;
-// Current ResetL output state
-uint64_t lp_mode_bitmap;
-// Current LPMode output state
-uint64_t dirty_ports_bitmap; // Bit 0..63: 1 = Unread state/telemetry change (clears on read)
-uint32_t blackbox_count;
-// Number of unread events in 64 KB ring buffer
-uint8_t reserved[16];
-} usb_status_snapshot_t;
-
-7. Firmware Loading, USB Bootloader & Unbrickable Recovery
-Every blank, factory-fresh RP2350B includes a permanent USB Boot ROM that enumerates automatically over USB
-when external QSPI flash is empty, eliminating the need for an external SWD programmer during board bring-up.
-
-Hardware Design Requirements for USB Flashing
-• 12 MHz Reference Crystal: Connect a 12 MHz crystal ( XIN / XOUT ) to the RP2350B; the Boot ROM requires it to
-lock the 48 MHz USB PLL.
-• USB Data Termination: Place 27 Ω series resistors on USB_DP and USB_DM close to the RP2350B pins.
-• QSPI_SS ( FLASH_CS ) Bootstrap Strapping: Pulling QSPI_SS LOW via a 1 kΩ series resistor while releasing
-RUN (reset) forces the Boot ROM into USB BOOTSEL mode even when valid firmware already resides in QSPI flash.
-• Host-Controlled Unbrickable Recovery: Wire two spare host CPU/BMC GPIOs (via open-drain buffers or
-1.8V→3.3V level shifters) to the RP2350B's RUN pin and QSPI_SS (through the 1 kΩ resistor). This allows the Linux
-host to force USB bootloader recovery in hardware even if a corrupted firmware build hangs prior to USB enumeration.
-
-RP2350B 64-Port Optical Transceiver & JTAG Aggregator — Rev 1.3
-
-Page 5 of 6
-
-Flashing & Field Update Workflows on Linux
-1. Initial Factory Bring-Up (Blank Flash): On first power-on, the RP2350B enumerates on Linux as USB Mass Storage
-( RP2350 ) and PICOBOOT vendor interface ( VID: 0x2E8A , PID: 0x000F ). Flash and boot firmware in one step via
-Raspberry Pi's picotool :
-sudo picotool load -f rp2350_qsfp_agg.uf2 -x
-
-2. Normal In-Band Field Updates: The Linux daemon sends opcode 0x07 (REBOOT_BOOTSEL) over EP1 OUT (or
-triggers Pico SDK's standard USB reset interface). Core 0 calls reset_usb_boot(0, 0) (C) or
-embassy_rp::rom_data::reset_to_usb_boot(0, 0) (Rust), immediately re-enumerating into the Boot ROM for
-picotool flashing.
-3. Out-of-Band Hardware Recovery: If firmware is unresponsive, the Linux host asserts QSPI_SS LOW, pulses RUN
-LOW→HIGH, releases QSPI_SS , and invokes picotool load -f .
-
-8. Linux Host Daemon & Out-of-Band Interrupt Integration
-• Level-Triggered Host Interrupt ( HOST_INT_N ): Active-low, level-triggered output from RP2350B to a host SoC/BMC
-GPIO (use an SN74LVC1T45 level shifter if the host uses 1.8V I/O). Core 1 holds HOST_INT_N LOW whenever
-dirty_ports_bitmap != 0 and releases it HIGH once the Linux daemon reads GET_STATUS ( 0x01 ).
-• udev Rule ( /etc/udev/rules.d/99-rp2350-qsfp.rules ): Assigns non-root group permissions, stable device
-symlinks (including Boot ROM rules), and disables USB autosuspend:
-
-# Runtime Vendor Bulk + CMSIS-DAP Interface
-SUBSYSTEM=="usb", ATTR{idVendor}=="cafe", ATTR{idProduct}=="4001", MODE="0660", GROUP="netadmin", SYMLINK+="
-# RP2350 USB Boot ROM (PICOBOOT) for passwordless field updates
-SUBSYSTEM=="usb", ATTR{idVendor}=="2e8a", ATTR{idProduct}=="000f", MODE="0660", GROUP="netadmin"
-
-• User-Space Event Loop & /dev/shm IPC: A C++/Rust daemon monitors HOST_INT_N via libgpiod v2 alongside
-async libusb / rusb transfers inside a single epoll / tokio loop, mapping the ~49 KB active shadow snapshot
-into /dev/shm/qsfp_shadow for zero-contention consumption by SONiC platformd , SNMP/gNMI agents, and CLI
-tools.
-
-RP2350B 64-Port Optical Transceiver & JTAG Aggregator — Rev 1.3
-
-Page 6 of 6
-
+RP2350B 64-Port Optical Transceiver & JTAG Aggregator — Rev 1.5                                                           Page 4 of 4
 

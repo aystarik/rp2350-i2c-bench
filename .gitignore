@@ -13,6 +13,9 @@
 # The pico-sdk firmware built for the bench (the C that actually runs).
 !/third_party/i2c-bench-fw/
 
+# CMake overlay for the unmodified pico-examples build.
+!/third_party/i2c-build/
+
 # The rp2350-emu fork is REQUIRED to build; its sha is pinned in Cargo.toml.
 # Recreate it with scripts/restore-fork.sh from this tracked bundle.
 !/third_party/rp2350-i2c-bench.patch
@@ -23,9 +26,10 @@
 # ---------------------------------------------------------------------------
 # Fetched or generated — intentionally not tracked, each has a tracked recipe.
 # ---------------------------------------------------------------------------
-#   third_party/{pico-sdk,pico-examples,picoem,Bramble,pico-bootrom-rp2350}/  git clones
+#   third_party/{pico-sdk,pico-examples}/  scripts/setup-third-party.sh
 #   third_party/fork/                 scripts/restore-fork.sh
-#   third_party/build-*/              cmake build output
+#   third_party/build-*/              scripts/setup-third-party.sh --build
+#   third_party/{picoem,Bramble,pico-bootrom-rp2350}/  analysis only
 #   third_party/tui-src/              extracted rp2350-emu-tui crate
 #   third_party/bootrom-*             built bootrom
 #   third_party/cmis.dis              objdump output

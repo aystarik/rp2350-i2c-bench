@@ -30,6 +30,15 @@ machines are consumed, so firmware has no spare SM.
 checkout without it, run `scripts/restore-fork.sh` first; see
 [docs/rp2350-emu-fork.md](docs/rp2350-emu-fork.md).
 
+The firmware tests also need pico-sdk and pico-examples. On a fresh checkout:
+
+```sh
+scripts/setup-third-party.sh --build
+```
+
+That clones both at pinned revisions and builds the images under
+`third_party/build-*`. Without them the firmware tests skip rather than fail.
+
 ```sh
 cargo test -p rp2350-i2c-bench
 ```
@@ -170,4 +179,7 @@ crates/rp2350-i2c-bench/
   tests/pico_example_i2c.rs   8 pico-examples firmware tests
 docs/
   rp2350_64port_transceiver_aggregator_spec-v6.pdf   the design spec
+scripts/
+  restore-fork.sh        clone the pinned emulator fork
+  setup-third-party.sh   fetch pico-sdk/pico-examples and build firmware
 ```

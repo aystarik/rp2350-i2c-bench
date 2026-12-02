@@ -116,12 +116,13 @@ QEMU or silicon is required for that.
 
 ### 10. No usable real bootrom
 
-The crate reads `roms/rp2350/bootrom-combined.bin` from the workspace root via
-`load_pinned_silicon_bootrom()`, and that file is not in the published crate. The
-bench seeds the post-bootrom state directly (`reset()`), boots firmware from its
-own vector table, and supplies a synthetic ROM for pico-sdk firmware. Firmware
-that needs mask-ROM behaviour beyond what the synthetic shim provides is not
-supported.
+The real bootrom is not in the published `rp2350-emu` crate. The bench keeps a
+clone of the fork at `third_party/fork` (`scripts/restore-fork.sh`); its
+`roms/rp2350/bootrom-combined.bin` is SHA-256 pinned by the pico-example tests.
+The bench seeds the post-bootrom state directly (`reset()`), boots firmware from
+its own vector table, and supplies a synthetic ROM for pico-sdk firmware.
+Firmware that needs mask-ROM behaviour beyond what the synthetic shim provides is
+not supported.
 
 ## Summary for firmware authors
 

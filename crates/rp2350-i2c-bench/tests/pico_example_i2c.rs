@@ -35,11 +35,11 @@ use rp2350_i2c_bench::pad::chip_drive;
 /// Where the build puts the flat image, relative to the workspace root.
 const FIRMWARE_REL: &str = "third_party/build-i2c/i2c/pio_i2c_bus_scan.bin";
 
-/// The genuine 32 KiB RP2350 mask ROM, SHA-256 pinned, from the `picoem` repo.
+/// The genuine 32 KiB RP2350 mask ROM, SHA-256 pinned, from the fork's `roms/`.
 ///
 /// Pinned by digest below, so a substituted image cannot silently change what
 /// these tests assert.
-const BOOTROM_REL: &str = "third_party/picoem/roms/rp2350/bootrom-combined.bin";
+const BOOTROM_REL: &str = "third_party/fork/roms/rp2350/bootrom-combined.bin";
 /// SHA-256 of the pinned bootrom.
 const BOOTROM_SHA256: &str = "c5f9c48c6539f043c423344a53ceaea3774dd1e4c337af49da741a5d259c84bc";
 
@@ -406,7 +406,7 @@ fn genuine_bootrom_stalls_on_rcp_seed_assertion() {
     use rp2350_emu::{Config, Emulator};
 
     let Some(rom) = load_bootrom() else { return };
-    let fw_path = workspace_root().join("third_party/picoem/roms/rp2350/blinky.bin");
+    let fw_path = workspace_root().join("third_party/fork/roms/rp2350/blinky.bin");
     if !fw_path.exists() {
         eprintln!("SKIP: reference blinky.bin not present");
         return;

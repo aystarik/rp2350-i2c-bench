@@ -28,12 +28,20 @@ See [rp2350-emu-fork.md](rp2350-emu-fork.md).
 
 ## Building the example
 
-Unmodified pico-examples, including its own pin assignment (GPIO 2/3, PIO0):
+Fetch pico-sdk and pico-examples at the pinned revisions, then build all images
+used by the firmware tests:
 
 ```sh
-cd third_party/build-i2c
-cmake -DPICO_BOARD=pico2 -DPICO_SDK_PATH=../pico-sdk ../i2c-build -G Ninja
-ninja
+scripts/setup-third-party.sh --build
+```
+
+For the unmodified example alone, including its own pin assignment (GPIO 2/3,
+PIO0):
+
+```sh
+cmake -S third_party/i2c-build -B third_party/build-i2c -G Ninja \
+  -DPICO_BOARD=pico2 -DPICO_SDK_PATH=$PWD/third_party/pico-sdk
+ninja -C third_party/build-i2c
 ```
 
 The firmware lands at `third_party/build-i2c/i2c/pio_i2c_bus_scan.bin`.
@@ -41,12 +49,12 @@ The firmware lands at `third_party/build-i2c/i2c/pio_i2c_bus_scan.bin`.
 To drive bench bus 0, use `third_party/i2c-bench-fw`, which is the same example
 with only the pin map changed to SDA=GPIO4, SCL=GPIO5, PIO1. It also builds
 `cmis_read_bench`, a register-read program that uses the unmodified
-`pio_i2c.c`/`pio_i2c.h` and `i2c.pio`. Build both with:
+`pio_i2c.c`/`pio_i2c.h` and `i2c.pio`. Build it with:
 
 ```sh
-cd third_party/build-bench-fw
-cmake -DPICO_BOARD=pico2 -DPICO_SDK_PATH=../pico-sdk ../i2c-bench-fw -G Ninja
-ninja
+cmake -S third_party/i2c-bench-fw -B third_party/build-bench-fw -G Ninja \
+  -DPICO_BOARD=pico2 -DPICO_SDK_PATH=$PWD/third_party/pico-sdk
+ninja -C third_party/build-bench-fw
 ```
 
 ## Running it
@@ -114,7 +122,7 @@ the PIO `OEOVER`/`FDEBUG` behaviour pico-sdk depends on. Use
 
 ## Real mask ROM
 
-`third_party/picoem/roms/rp2350/bootrom-combined.bin` is the genuine 32 KiB mask
+`third_party/fork/roms/rp2350/bootrom-combined.bin` is the genuine 32 KiB mask
 ROM, pinned by SHA-256
 `c5f9c48c6539f043c423344a53ceaea3774dd1e4c337af49da741a5d259c84bc`. It loads and
 resets correctly, but the SHA-256 peripheral never sets `CSR.WDATA_READY`, so the

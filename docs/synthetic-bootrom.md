@@ -29,6 +29,19 @@ board.run(cycles);
 `reset()` takes SP and PC from the bootrom vector table, not from the flash
 image. `load_flash` alone therefore leaves `PC = SP = 0`.
 
+## Building the images
+
+`tests/synthetic_boot.rs` loads images from `third_party/build-*`. Fetch the
+pinned pico-sdk and pico-examples and build them:
+
+```sh
+scripts/setup-third-party.sh --build
+```
+
+That builds `build-i2c` (the unmodified example), `build-bench-fw` (the
+bench-matched firmware), and the pico-examples `hello_multicore` and
+`hello_gpio_irq` images in `build-multicore`.
+
 ## Image contents
 
 32 KiB, assembled at runtime by `synthetic_rom::RomBuilder`:
