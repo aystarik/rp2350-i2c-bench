@@ -884,7 +884,7 @@ fn inserting_a_module_updates_both_views() {
 /// is `IntL` — both inputs — but banks 2-4 are `ResetL`/`LPMode`/`ModSelL`, which
 /// are outputs, and `pin_levels` masks inputs through the direction config. So
 /// every cage landing on banks 2-4 read as permanently absent. With the old
-/// mapping only 16 of 64 cages were observable at all, and the spec (rev 1.3 §4)
+/// mapping only 16 of 64 cages were observable at all, and the spec (rev 1.5 §4)
 /// assigns each expander 1-to-1 with a single 8-port group: presence is always
 /// bank 0.
 #[test]

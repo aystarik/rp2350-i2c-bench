@@ -1,5 +1,5 @@
 //! Testbench for the RP2350B 64-port optical transceiver aggregator firmware
-//! described in `docs/rp2350_64port_transceiver_aggregator_spec-v4.pdf` (rev 1.3).
+//! described in `docs/rp2350_64port_transceiver_aggregator_spec-v6.pdf` (rev 1.5).
 //!
 //! # The board
 //!
@@ -56,13 +56,13 @@
 //!
 //! Both paths use the identical bus and device models.
 //!
-//! # Two things that will surprise firmware authors
+//! # Firmware constraints
 //!
-//! * `MOV PINDIRS` works in this emulator but does not exist on silicon — use
-//!   `OUT PINDIRS` / `SET PINDIRS`.
-//! * The hardware I2C0/I2C1 controllers are register stubs that never drive a pin,
-//!   so the OOB expanders cannot be exercised firmware-side here. See
-//!   `docs/emulator-notes.md`.
+//! * Pin timing is sampled per quantum. The board sets `step_quantum = 1`; do
+//!   not raise it if the firmware samples pins mid-bit.
+//! * The hardware I2C0/I2C1 controllers do not drive pads. The bench installs an
+//!   `I2cResponder` so register-level transactions reach the expander models, but
+//!   the electrical path needs QEMU or silicon. See `docs/emulator-notes.md`.
 
 pub mod board;
 pub mod bus;

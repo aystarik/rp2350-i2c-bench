@@ -9,11 +9,10 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.88"
 
 [workspace.dependencies]
-# Patched from 0.2.6: see docs/synthetic-bootrom.md and third_party/vendor/PATCHES.md.
-# Upstream defects fixed locally: BOOTRAM at 0x400E_0000, and the ARMv8-M
-# acquire/release exclusives. See docs/vendored-rp2350-emu-patches.md.
-# Re-vendoring steps and verification are in that document.
-rp2350-emu = { git = "file:///home/aystarik/rp2350/third_party/fork", rev = "18101bee3bf2ac65a2ff9e9d7d2a092f8296d890" }
+# Patched from 0.2.6: see docs/rp2350-emu-fork.md.
+# The fork fixes BOOTRAM, ARMv8-M atomics, PIO/GPIO/UART behaviour and the
+# hardware-I2C and DMA paths this bench uses. Recovery steps are in that doc.
+rp2350-emu = { git = "https://github.com/aystarik/picoem.git", rev = "18101bee3bf2ac65a2ff9e9d7d2a092f8296d890" }
 
 # The emulator core is hot; build dependencies optimised even in dev/test so
 # PIO stepping is fast enough for whole-bus scenarios.

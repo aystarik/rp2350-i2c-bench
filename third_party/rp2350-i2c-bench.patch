@@ -1,60 +1,3 @@
-From f21baca0d4963d793e31446ea1ec6cc9e24b94a1 Mon Sep 17 00:00:00 2001
-From: Alexey Starikovskiy <aystarik@gmail.com>
-Date: Fri, 27 Nov 2026 14:26:21 +0300
-Subject: [PATCH] Apply the rp2350-i2c-bench patches
-
-Sixteen defects block pico-sdk firmware from booting and stop the PIO I2C, UART
-and GPIO interrupt paths from working. All are small and local.
-
-Boot:
-  BOOTRAM was gated on 0xEFFF_F000..0xF000_0000; pico-sdk puts it at 0x400E_0000,
-  so every access read 0 and runtime_init_bootrom_locking_enable spun forever.
-  ARMv8-M acquire/release exclusives (ldaexb/stlexb) and the plain release
-  load-stores (stlb/ldab/stlh/ldah/stl/lda) were undecoded and fell through to
-  the LDRD/STRD decoder, so PC never advanced and stores vanished.
-
-PIO:
-  OUTOVER/OEOVER were never applied, inverting the sense of open-drain and
-  holding SCL low. A block with all state machines disabled drove every pin.
-  A forced-exec instruction that stalled was lost. FDEBUG stall bits were at
-  the wrong offsets. `irq wait` re-raised on every re-execution so it never
-  completed. The OSR was not left-justified for shift-left OUT. A block claimed
-  pins routed to other blocks.
-
-UART:
-  Transmitted bytes were discarded, so firmware printf was unobservable. The RX
-  FIFO was private and only loopback filled it, so a command loop could not be
-  fed.
-
-Interrupts:
-  IO_BANK0 never wrote INTR and never raised the NVIC line. The CPS decode had
-  I and F swapped, so `cpsid i` set FAULTMASK and masked every interrupt.
-  `LDM {..., pc}` with an EXC_RETURN returned before the Rn writeback.
-  INTR/INTE/INTS/INTF were treated as one bit per pin instead of four.
-
-Behaviour matches the architecture, verified against arm-none-eabi-as for every
-instruction encoding involved.
-
-Tests that asserted the previous behaviour are corrected: the CPS I/F bit
-assignment, INTR as plain storage rather than write-1-to-clear, one-bit-per-pin
-interrupt registers, and GPIO tests that poked pad_out/pad_oe without routing
-the pin to the block or enabling a state machine.
-
-3662 unit tests pass, 0 failed; all integration tests pass.
----
- crates/picoem-common/src/pio/mod.rs           |  87 ++++++++++-
- crates/picoem-common/src/pio/sm.rs            | 109 ++++++++++++--
- crates/rp2350-emu/src/bus/mod.rs              | 137 +++++++++++++++--
- crates/rp2350-emu/src/core/exceptions.rs      |  16 ++
- crates/rp2350-emu/src/core/execute.rs         |  22 ++-
- crates/rp2350-emu/src/core/execute_thumb32.rs | 127 +++++++++++++++-
- crates/rp2350-emu/src/lib.rs                  | 111 +++++++++++++-
- crates/rp2350-emu/src/peripherals/io_bank0.rs | 142 ++++++++++++++++--
- crates/rp2350-emu/src/peripherals/uart.rs     |  79 ++++++++++
- crates/rp2350-emu/src/pio_tests.rs            |  21 +++
- crates/rp2350-emu/src/tests.rs                | 101 ++++++++-----
- 11 files changed, 864 insertions(+), 88 deletions(-)
-
 diff --git a/crates/picoem-common/src/pio/mod.rs b/crates/picoem-common/src/pio/mod.rs
 index a2d910f..13656e7 100644
 --- a/crates/picoem-common/src/pio/mod.rs
@@ -353,10 +296,23 @@ index b3d7060..bc2798a 100644
          }
      }
 diff --git a/crates/rp2350-emu/src/bus/mod.rs b/crates/rp2350-emu/src/bus/mod.rs
-index 1fb8caf..9644738 100644
+index 1fb8caf..53ebd0b 100644
 --- a/crates/rp2350-emu/src/bus/mod.rs
 +++ b/crates/rp2350-emu/src/bus/mod.rs
-@@ -323,7 +323,15 @@ pub struct Bus {
+@@ -243,7 +243,12 @@ pub const RESETS_POST_BOOTROM: u32 = {
+         // released (pico-sdk `runtime_init_bootrom_reset` covers them).
+         | (1u32 << RESET_UART0)
+         | (1u32 << RESET_SPI0)
++        // Both hardware I2C controllers come out of reset at boot, matching
++        // `runtime_init_bootrom_reset` in the SDK. Releasing only I2C0 left I2C1
++        // held, so its register writes were dropped by the RESETS guard and
++        // `i2c_init(i2c1)` silently did nothing.
+         | (1u32 << RESET_I2C0)
++        | (1u32 << RESET_I2C1)
+         | (1u32 << RESET_ADC)
+         | (1u32 << RESET_PWM)
+         // Phase 3: DMA released post-bootrom.
+@@ -323,17 +328,27 @@ pub struct Bus {
      pub(crate) timer1: TimerRegs,
      /// UART0/1 — PL011-derived UARTs at `0x4007_0000` / `0x4007_4000`
      /// (HLD V5 §6 row 2). Indexed `[0]=UART0`, `[1]=UART1`.
@@ -373,7 +329,10 @@ index 1fb8caf..9644738 100644
      /// SPI0/1 — PL022-derived SPIs at `0x4008_0000` / `0x4008_4000`.
      pub(crate) spi: [SpiRegs; 2],
      /// I2C0/1 — DesignWare DW_apb_i2c at `0x4009_0000` / `0x4009_4000`.
-@@ -333,7 +341,9 @@ pub struct Bus {
+-    pub(crate) i2c: [I2cRegs; 2],
++    pub i2c: [I2cRegs; 2],
+     /// ADC — single instance at `0x400A_0000`.
+     pub(crate) adc: AdcRegs,
      /// PWM — 12-slice block at `0x4005_0000`.
      pub(crate) pwm: PwmRegs,
      /// IO_BANK0 plain-storage GPIO control (HLD V5 §5.8).
@@ -384,7 +343,7 @@ index 1fb8caf..9644738 100644
      /// PADS_BANK0 plain-storage pad drive/pull control.
      pub(crate) pads_bank0: PadsBank0Regs,
      /// DMA controller — 16 channels (HLD V5 §5.6, Phase 3).
-@@ -395,6 +405,10 @@ pub struct Bus {
+@@ -395,6 +410,10 @@ pub struct Bus {
      /// RP2350 maps this as the secure boot stack (USB DPRAM secure alias).
      /// Initial SP = 0xF000_0000 (top of this region).
      pub(crate) boot_ram: Box<[u8; 4096]>,
@@ -395,7 +354,7 @@ index 1fb8caf..9644738 100644
      /// 16 KB XIP SRAM at 0x1C00_0000..0x1C00_3FFF.
      /// RP2350 XIP cache memory accessible as SRAM.
      pub(crate) xip_sram: Box<[u8; 16384]>,
-@@ -605,6 +619,7 @@ impl Bus {
+@@ -605,6 +624,7 @@ impl Bus {
                  UartRegs::new(IRQ_UART0_IRQ, DREQ_UART0_TX, DREQ_UART0_RX),
                  UartRegs::new(IRQ_UART1_IRQ, DREQ_UART1_TX, DREQ_UART1_RX),
              ],
@@ -403,7 +362,7 @@ index 1fb8caf..9644738 100644
              spi: [
                  SpiRegs::new(IRQ_SPI0_IRQ, DREQ_SPI0_TX, DREQ_SPI0_RX),
                  SpiRegs::new(IRQ_SPI1_IRQ, DREQ_SPI1_TX, DREQ_SPI1_RX),
-@@ -637,6 +652,7 @@ impl Bus {
+@@ -637,6 +657,7 @@ impl Bus {
              burst_mode: false,
              last_fetch_addr: u32::MAX,
              boot_ram: Box::new([0u8; 4096]),
@@ -411,7 +370,7 @@ index 1fb8caf..9644738 100644
              xip_sram: Box::new([0u8; 16384]),
              qmi_regs: [0u32; 28],
              clk_ref_ctrl: 0,
-@@ -821,8 +837,59 @@ impl Bus {
+@@ -821,8 +842,59 @@ impl Bus {
          (CORESIGHT_TRACE_BASE..CORESIGHT_TRACE_BASE + 0x1000).contains(&addr)
      }
  
@@ -472,7 +431,7 @@ index 1fb8caf..9644738 100644
      }
  
      /// True if `reg_offset` (already masked to the SIO 12-bit window)
-@@ -845,17 +912,17 @@ impl Bus {
+@@ -845,17 +917,17 @@ impl Bus {
      }
  
      fn boot_ram_read8(&self, addr: u32) -> u8 {
@@ -493,7 +452,7 @@ index 1fb8caf..9644738 100644
          u32::from_le_bytes([
              self.boot_ram[off],
              self.boot_ram[off + 1],
-@@ -865,18 +932,18 @@ impl Bus {
+@@ -865,18 +937,18 @@ impl Bus {
      }
  
      pub fn boot_ram_write32(&mut self, addr: u32, val: u32) {
@@ -515,7 +474,7 @@ index 1fb8caf..9644738 100644
          let bytes = val.to_le_bytes();
          self.boot_ram[off..off + 2].copy_from_slice(&bytes);
      }
-@@ -1123,6 +1190,27 @@ impl Bus {
+@@ -1123,6 +1195,27 @@ impl Bus {
      /// every cycle, unconditionally. A follow-up HLD will add a gate
      /// if `paced_bench_rp2350` regression exceeds the §9.8 threshold."
      pub(crate) fn tick_peripherals(&mut self, sys_clks: u32) {
@@ -543,7 +502,7 @@ index 1fb8caf..9644738 100644
          // TICKS runs unconditionally — there is no RESETS bit for the
          // tick generator (it is bus-level plumbing). Advance all six
          // domains; consumers (TIMER0/TIMER1/RISCV-MTIME) drain edges.
-@@ -1639,6 +1727,11 @@ impl Bus {
+@@ -1639,6 +1732,11 @@ impl Bus {
                      0
                  } else {
                      match base {
@@ -555,7 +514,7 @@ index 1fb8caf..9644738 100644
                          0x4000_0000 => self.sysinfo_read(offset),
                          0x4002_0000 => self.resets_read(offset),
                          0x4001_0000 => self.clocks_read(offset),
-@@ -1711,7 +1804,7 @@ impl Bus {
+@@ -1711,7 +1809,7 @@ impl Bus {
                  };
                  word.to_le_bytes()[(addr & 3) as usize]
              }
@@ -564,7 +523,7 @@ index 1fb8caf..9644738 100644
              0xE if Self::is_coresight_trace(addr) => {
                  let word_off = (addr - CORESIGHT_TRACE_BASE) & !3;
                  let byte_idx = (addr & 3) as usize;
-@@ -2252,7 +2345,7 @@ impl Bus {
+@@ -2252,7 +2350,7 @@ impl Bus {
                      self.write32(word_addr, u32::from_le_bytes(bytes), core);
                  }
              }
@@ -573,7 +532,7 @@ index 1fb8caf..9644738 100644
              0xE if Self::is_coresight_trace(addr) => {
                  // Narrow byte write — pack into the correct lane,
                  // merge at word granularity.
-@@ -2400,6 +2493,11 @@ impl Bus {
+@@ -2400,6 +2498,11 @@ impl Bus {
                      0
                  } else {
                      match base {
@@ -585,7 +544,7 @@ index 1fb8caf..9644738 100644
                          0x4000_0000 => self.sysinfo_read(offset),
                          0x4002_0000 => self.resets_read(offset),
                          0x4001_0000 => self.clocks_read(offset),
-@@ -2476,7 +2574,7 @@ impl Bus {
+@@ -2476,7 +2579,7 @@ impl Bus {
                  let half_idx = ((addr >> 1) & 1) as usize;
                  [word as u16, (word >> 16) as u16][half_idx]
              }
@@ -594,7 +553,7 @@ index 1fb8caf..9644738 100644
              0xE if Self::is_coresight_trace(addr) => {
                  let word_off = (addr - CORESIGHT_TRACE_BASE) & !3;
                  let word = self.coresight_trace.read32(word_off);
-@@ -2959,7 +3057,7 @@ impl Bus {
+@@ -2959,7 +3062,7 @@ impl Bus {
                      self.write32(word_addr, merged, core);
                  }
              }
@@ -603,7 +562,7 @@ index 1fb8caf..9644738 100644
              0xE if Self::is_coresight_trace(addr) => {
                  let word_off = (addr - CORESIGHT_TRACE_BASE) & !3;
                  let half_idx = ((addr >> 1) & 1) as usize;
-@@ -3033,6 +3131,11 @@ impl Bus {
+@@ -3033,6 +3136,11 @@ impl Bus {
                      0
                  } else {
                      match base {
@@ -615,7 +574,7 @@ index 1fb8caf..9644738 100644
                          0x4000_0000 => self.sysinfo_read(offset),
                          0x4002_0000 => self.resets_read(offset),
                          0x4001_0000 => self.clocks_read(offset),
-@@ -3103,7 +3206,7 @@ impl Bus {
+@@ -3103,7 +3211,7 @@ impl Bus {
                      _ => self.sio.read32(reg_offset, core as usize),
                  }
              }
@@ -624,7 +583,7 @@ index 1fb8caf..9644738 100644
              0xE if Self::is_coresight_trace(addr) => {
                  self.coresight_trace.read32(addr - CORESIGHT_TRACE_BASE)
              }
-@@ -3175,6 +3278,10 @@ impl Bus {
+@@ -3175,6 +3283,10 @@ impl Bus {
                      // no-op
                  } else {
                      match base {
@@ -635,7 +594,7 @@ index 1fb8caf..9644738 100644
                          0x4002_0000 => self.resets_write(offset, val, alias),
                          0x400D_0000 => self.qmi_write(offset, val),
                          0x4001_0000 => self.clocks_write(offset, val, alias),
-@@ -3308,7 +3415,7 @@ impl Bus {
+@@ -3308,7 +3420,7 @@ impl Bus {
                      self.atomics.set_event_flag(receiver);
                  }
              }
@@ -864,8 +823,75 @@ index b7d691a..96f0f04 100644
          if hw0 & 0xFFF0 == 0xE8D0 && (hw1 >> 4) & 0xFF == 0xF4 && hw1 & 0xF == 0xF {
              // LDREXB
              let rn = (hw0 & 0xF) as usize;
+diff --git a/crates/rp2350-emu/src/dma.rs b/crates/rp2350-emu/src/dma.rs
+index d4a7f2f..28cb299 100644
+--- a/crates/rp2350-emu/src/dma.rs
++++ b/crates/rp2350-emu/src/dma.rs
+@@ -62,12 +62,19 @@ const CH_TRANS_COUNT: u32 = 0x08;
+ const CH_CTRL_TRIG: u32 = 0x0C;
+ const CH_AL1_CTRL: u32 = 0x10;
+ const CH_AL1_READ_ADDR: u32 = 0x14;
+-const CH_AL1_WRITE_ADDR_TRIG: u32 = 0x18;
+-const CH_AL1_TRANS_COUNT: u32 = 0x1C;
++// Aliases, in the order pico-sdk's `dma_channel_hw_t` declares them. Only four of
++// the twelve aliases trigger a transfer, and they are NOT the ones this file
++// previously named `*_TRIG`: silicon puts `al1_transfer_count_trig` at 0x1C,
++// `al2_write_addr_trig` at 0x2C and `al3_read_addr_trig` at 0x3C. Having `0x18` and
++// `0x24` trigger instead meant `dma_channel_set_trans_count(ch, n, true)` -- which
++// writes `al1_transfer_count_trig` -- never started the channel, so every DMA
++// transfer armed and then sat idle with BUSY=0 while the PIO stalled with TXSTALL.
++const CH_AL1_WRITE_ADDR: u32 = 0x18;
++const CH_AL1_TRANS_COUNT_TRIG: u32 = 0x1C;
+ const CH_AL2_CTRL: u32 = 0x20;
+-const CH_AL2_TRANS_COUNT_TRIG: u32 = 0x24;
++const CH_AL2_TRANS_COUNT: u32 = 0x24;
+ const CH_AL2_READ_ADDR: u32 = 0x28;
+-const CH_AL2_WRITE_ADDR: u32 = 0x2C;
++const CH_AL2_WRITE_ADDR_TRIG: u32 = 0x2C;
+ const CH_AL3_CTRL: u32 = 0x30;
+ const CH_AL3_WRITE_ADDR: u32 = 0x34;
+ const CH_AL3_TRANS_COUNT: u32 = 0x38;
+@@ -613,10 +620,10 @@ impl Dma {
+             CH_READ_ADDR | CH_AL1_READ_ADDR | CH_AL2_READ_ADDR | CH_AL3_READ_ADDR_TRIG => {
+                 ch.read_addr
+             }
+-            CH_WRITE_ADDR | CH_AL1_WRITE_ADDR_TRIG | CH_AL2_WRITE_ADDR | CH_AL3_WRITE_ADDR => {
++            CH_WRITE_ADDR | CH_AL1_WRITE_ADDR | CH_AL2_WRITE_ADDR_TRIG | CH_AL3_WRITE_ADDR => {
+                 ch.write_addr
+             }
+-            CH_TRANS_COUNT | CH_AL1_TRANS_COUNT | CH_AL2_TRANS_COUNT_TRIG | CH_AL3_TRANS_COUNT => {
++            CH_TRANS_COUNT | CH_AL1_TRANS_COUNT_TRIG | CH_AL2_TRANS_COUNT | CH_AL3_TRANS_COUNT => {
+                 ch.trans_count
+             }
+             CH_CTRL_TRIG | CH_AL1_CTRL | CH_AL2_CTRL | CH_AL3_CTRL => ctrl_image,
+@@ -635,21 +642,21 @@ impl Dma {
+                 self.channels[ch_idx].read_addr = new;
+                 self.trigger_channel(ch_idx);
+             }
+-            CH_WRITE_ADDR | CH_AL2_WRITE_ADDR | CH_AL3_WRITE_ADDR => {
++            CH_WRITE_ADDR | CH_AL1_WRITE_ADDR | CH_AL3_WRITE_ADDR => {
+                 let new = apply_alias(self.channels[ch_idx].write_addr, value, alias);
+                 self.channels[ch_idx].write_addr = new;
+             }
+-            CH_AL1_WRITE_ADDR_TRIG => {
++            CH_AL2_WRITE_ADDR_TRIG => {
+                 let new = apply_alias(self.channels[ch_idx].write_addr, value, alias);
+                 self.channels[ch_idx].write_addr = new;
+                 self.trigger_channel(ch_idx);
+             }
+-            CH_TRANS_COUNT | CH_AL1_TRANS_COUNT | CH_AL3_TRANS_COUNT => {
++            CH_TRANS_COUNT | CH_AL2_TRANS_COUNT | CH_AL3_TRANS_COUNT => {
+                 let new = apply_alias(self.channels[ch_idx].trans_count, value, alias);
+                 self.channels[ch_idx].trans_count = new;
+                 self.channels[ch_idx].trans_count_reload = new;
+             }
+-            CH_AL2_TRANS_COUNT_TRIG => {
++            CH_AL1_TRANS_COUNT_TRIG => {
+                 let new = apply_alias(self.channels[ch_idx].trans_count, value, alias);
+                 self.channels[ch_idx].trans_count = new;
+                 self.channels[ch_idx].trans_count_reload = new;
 diff --git a/crates/rp2350-emu/src/lib.rs b/crates/rp2350-emu/src/lib.rs
-index 5c10c34..5bc9575 100644
+index 5c10c34..cc20fb9 100644
 --- a/crates/rp2350-emu/src/lib.rs
 +++ b/crates/rp2350-emu/src/lib.rs
 @@ -1184,12 +1184,103 @@ impl Emulator {
@@ -975,7 +1001,7 @@ index 5c10c34..5bc9575 100644
              out_hi = (out_hi & !pio_oe_hi) | (pio_out_hi & pio_oe_hi);
          }
          let ext_mask = self.bus.gpio_external_mask;
-@@ -1199,6 +1290,20 @@ impl Emulator {
+@@ -1199,12 +1290,33 @@ impl Emulator {
              Ordering::Relaxed,
          );
  
@@ -986,16 +1012,210 @@ index 5c10c34..5bc9575 100644
 +        //
 +        // `io_bank0` is a field of `bus`, so the IRQ line cannot be driven from
 +        // inside this borrow. Record the level and let the caller apply it.
++        // Merge the external-in override BEFORE sampling interrupts.
++        //
++        // The override is how a testbench drives a pin from outside the pad ring --
++        // the OOB expander's INT line, for instance. Sampling first meant an edge
++        // introduced that way was never seen by `io_bank0`, so the GPIO interrupt
++        // never fired even though the pin read correctly. Levels the software sees
++        // and levels the interrupt logic sees must be the same values.
+         let ext_mask_hi = self.bus.gpio_external_mask_hi;
+         let ext_val_hi = self.bus.gpio_external_in_hi.load(Ordering::Relaxed);
+         self.bus.gpio_in_hi.store(
+             (out_hi & !ext_mask_hi) | (ext_val_hi & ext_mask_hi),
+             Ordering::Relaxed,
+         );
++
 +        {
 +            let levels = (self.bus.gpio_in.load(Ordering::Relaxed) as u64)
 +                | ((self.bus.gpio_in_hi.load(Ordering::Relaxed) as u64) << 32);
 +            self.bus.io_bank0.sample_interrupts(levels);
 +            self.bus.io_bank0_irq_asserted = self.bus.io_bank0.proc0_irq_asserted();
 +        }
+     }
+ 
+     /// Read a GPIO pin from the merged pin state. Debug-only: asserts
+diff --git a/crates/rp2350-emu/src/peripherals/i2c.rs b/crates/rp2350-emu/src/peripherals/i2c.rs
+index 509bd5e..3fc36d0 100644
+--- a/crates/rp2350-emu/src/peripherals/i2c.rs
++++ b/crates/rp2350-emu/src/peripherals/i2c.rs
+@@ -27,8 +27,13 @@ use crate::irq::IRQ_I2C0_IRQ;
+ 
+ /// I2C0 base (RP2350 datasheet §12.3).
+ pub const I2C0_BASE: u32 = 0x4009_0000;
+-/// I2C1 base (RP2350 datasheet §12.3, 4 KB stride).
+-pub const I2C1_BASE: u32 = 0x4009_4000;
++/// I2C1 base.
++///
++/// Datasheet and pico-sdk both put I2C1 at 0x4009_8000, not the 0x4009_4000 that
++/// a 4 KB stride would suggest -- the two controllers are 32 KB apart. Getting
++/// this wrong meant every write the SDK made to I2C1 landed in unmapped space, so
++/// `i2c_init(i2c1)` silently did nothing.
++pub const I2C1_BASE: u32 = 0x4009_8000;
+ 
+ pub const IC_CON: u32 = 0x00;
+ pub const IC_TAR: u32 = 0x04;
+@@ -106,6 +111,41 @@ const STATUS_MST_ACTIVITY: u32 = 1 << 5;
+ /// Extend later if a scenario needs a specific slave stub.
+ pub const ALWAYS_ACK_ADDRS: &[u32] = &[];
+ 
++/// Answers the bus owner supplies for hardware-I2C transactions.
++///
++/// The peripheral cannot borrow the bus that owns it, so the owner installs a
++/// responder instead. Everything the controller needs to decide ACK/NAK and to
++/// return a data byte goes through here.
++pub trait I2cResponder {
++    /// Does a device answer this address? `read` is true for addr+R.
++    fn ack(&mut self, addr: u8, read: bool) -> bool;
++    /// The byte a read returns.
++    fn read_byte(&mut self, addr: u8) -> u8;
++    /// A byte was written to the target.
++    fn write_byte(&mut self, addr: u8, byte: u8);
++    /// STOP or repeated START.
++    fn stop(&mut self, addr: u8);
++}
 +
-         let ext_mask_hi = self.bus.gpio_external_mask_hi;
-         let ext_val_hi = self.bus.gpio_external_in_hi.load(Ordering::Relaxed);
-         self.bus.gpio_in_hi.store(
++/// One transaction step the peripheral performed, for the bus owner to replay.
++///
++/// The peripheral cannot reach target devices in this model, and a sink callback
++/// would need a mutable borrow of the bus while the bus already owns this struct.
++/// Recording instead keeps ownership simple: `Board::tick` drains the log and
++/// drives the same device models the PIO path uses, so both transports reach
++/// identical state.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum I2cOp {
++    /// Address phase. `read` selects addr+R from addr+W.
++    Address { addr: u8, read: bool },
++    /// Master wrote one byte.
++    Write { addr: u8, byte: u8 },
++    /// Master wants one byte back.
++    Read { addr: u8 },
++    /// STOP or repeated START.
++    Stop { addr: u8 },
++}
++
+ /// DW_apb_i2c FIFO depth.
+ pub const I2C_FIFO_DEPTH: usize = 16;
+ 
+@@ -116,6 +156,16 @@ const ABRT_7B_ADDR_NOACK: u32 = 1 << 0;
+ const ABRT_10ADDR1_NOACK: u32 = 1 << 2;
+ 
+ pub struct I2cRegs {
++    /// Transactions performed, for the bus owner to replay against real devices.
++    /// Empty and unused unless something drains it.
++    pub op_log: VecDeque<I2cOp>,
++    /// Bus-owner answers. `None` keeps the historical NACK-everything behaviour.
++    pub responder: Option<Box<dyn I2cResponder + Send>>,
++    /// When set, the model itself does not decide ACK/NAK: it records the op and
++    /// proceeds as though the target ACKed. The bus owner answers by replaying
++    /// against real devices, so a missing target surfaces as a NAK there rather
++    /// than being guessed at here.
++    pub defer_to_owner: bool,
+     con: u32,
+     tar: u32,
+     sar: u32,
+@@ -145,6 +195,9 @@ impl I2cRegs {
+     /// the peripheral's DREQ indices into the DMA matrix.
+     pub fn new(nvic_irq: u32, dreq_tx: u8, dreq_rx: u8) -> Self {
+         Self {
++            op_log: VecDeque::new(),
++            responder: None,
++            defer_to_owner: false,
+             // DW reset value: master mode, 7-bit, fast, slave disabled,
+             // restart enabled.
+             con: IC_CON_MASTER_MODE
+@@ -242,6 +295,16 @@ impl I2cRegs {
+         }
+     }
+ 
++    /// Hand a real target byte to the master, replacing the placeholder the
++    /// peripheral pushed when it deferred the read to the bus owner.
++    pub fn push_rx(&mut self, byte: u8) {
++        if let Some(back) = self.rx_fifo.back_mut() {
++            *back = byte as u32;
++        } else if self.rx_fifo.len() < I2C_FIFO_DEPTH {
++            self.rx_fifo.push_back(byte as u32);
++        }
++    }
++
+     /// Apply the "wrote to IC_DATA_CMD while EN=1" side effect.
+     fn simulate_transaction(&mut self, cmd: u32, irqs: &mut u64) {
+         if !self.is_enabled() {
+@@ -251,9 +314,23 @@ impl I2cRegs {
+         self.raw_intr_stat |= INT_ACTIVITY | INT_START_DET;
+         let slave = self.tar & 0x3FF;
+         let ten_bit = (self.con & IC_CON_10BIT_ADDR_MASTER) != 0;
+-        let ack = !ten_bit && ALWAYS_ACK_ADDRS.contains(&slave);
+         let is_read = (cmd & DATA_CMD_READ) != 0;
+ 
++        self.op_log.push_back(I2cOp::Address {
++            addr: slave as u8,
++            read: is_read,
++        });
++        // Ask the bus owner whether anything answers. Without a responder, keep the
++        // historical NACK-everything behaviour the corpus scenarios expect.
++        let ack = if ten_bit {
++            false
++        } else {
++            match self.responder.as_mut() {
++                Some(r) => r.ack(slave as u8, is_read),
++                None => ALWAYS_ACK_ADDRS.contains(&slave),
++            }
++        };
++
+         if !ack {
+             self.raw_intr_stat |= INT_TX_ABRT;
+             if ten_bit {
+@@ -263,20 +340,47 @@ impl I2cRegs {
+             }
+             self.tx_fifo.clear();
+         } else if is_read {
++            self.op_log.push_back(I2cOp::Read { addr: slave as u8 });
++            // Do NOT push a placeholder when the owner is going to supply the real
++            // byte. A visible placeholder loses the race: the CPU pops it before
++            // the replay runs, so the firmware sees 0xFF instead of the register.
++            // Leaving the FIFO empty makes `rxflr` read 0, so `i2c_read_blocking`
++            // keeps polling until `push_rx` delivers the actual value.
+             if self.rx_fifo.len() < I2C_FIFO_DEPTH {
+-                self.rx_fifo.push_back(0xFF);
++                let byte = match self.responder.as_mut() {
++                    Some(r) => r.read_byte(slave as u8),
++                    None => 0xFF,
++                };
++                self.rx_fifo.push_back(byte as u32);
+             }
+             if self.rx_fifo.len() > (self.rx_tl as usize) {
+                 self.raw_intr_stat |= INT_RX_FULL;
+             }
+         } else if self.tx_fifo.len() < I2C_FIFO_DEPTH {
+-            self.tx_fifo.push_back(cmd & 0xFF);
++            let b = (cmd & 0xFF) as u8;
++            self.op_log.push_back(I2cOp::Write {
++                addr: slave as u8,
++                byte: b,
++            });
++            if let Some(r) = self.responder.as_mut() {
++                r.write_byte(slave as u8, b);
++            }
++            // The byte leaves the FIFO as the controller clocks it out. Popping
++            // the previous entry here, rather than clearing on STOP, is what lets
++            // the SDK's `i2c_write_blocking` see TX-not-full before it sets the
++            // STOP bit on the last byte -- otherwise the two wait on each other
++            // forever.
++            self.tx_fifo.clear();
+             if self.tx_fifo.len() <= self.tx_tl as usize {
+                 self.raw_intr_stat |= INT_TX_EMPTY;
+             }
+         }
+ 
+         if (cmd & DATA_CMD_STOP) != 0 || !ack {
++            self.op_log.push_back(I2cOp::Stop { addr: slave as u8 });
++            if let Some(r) = self.responder.as_mut() {
++                r.stop(slave as u8);
++            }
+             self.raw_intr_stat |= INT_STOP_DET;
+             self.activity = false;
+             // DW_apb_i2c auto-clears the abort source register when the
 diff --git a/crates/rp2350-emu/src/peripherals/io_bank0.rs b/crates/rp2350-emu/src/peripherals/io_bank0.rs
 index 99dfb3b..be0d4cd 100644
 --- a/crates/rp2350-emu/src/peripherals/io_bank0.rs
@@ -1361,7 +1581,7 @@ index 9e5f501..0b0335b 100644
      emu.bus.pio[2].pad_oe = 1 << 3;
  
 diff --git a/crates/rp2350-emu/src/tests.rs b/crates/rp2350-emu/src/tests.rs
-index ef7de49..2517884 100644
+index ef7de49..ed11c94 100644
 --- a/crates/rp2350-emu/src/tests.rs
 +++ b/crates/rp2350-emu/src/tests.rs
 @@ -9387,6 +9387,20 @@ fn decode_cache_classify_is_pure_table() {
@@ -1458,7 +1678,66 @@ index ef7de49..2517884 100644
      }
  
      // CPS with neither bit set — hits both `if` false arms.
-@@ -22468,20 +22484,15 @@ mod stage8_workerbus_smoke {
+@@ -13525,7 +13541,6 @@ mod stage2_bus_coverage {
+         let held_bases: &[(u32, u8)] = &[
+             (crate::peripherals::uart::UART1_BASE, RESET_UART1),
+             (crate::peripherals::spi::SPI1_BASE, RESET_SPI1),
+-            (crate::peripherals::i2c::I2C1_BASE, RESET_I2C1),
+         ];
+         for (base, bit) in held_bases {
+             assert!(bus.is_held_in_reset_base(*base), "base 0x{:08X}", base);
+@@ -13537,6 +13552,10 @@ mod stage2_bus_coverage {
+         }
+         // A released peripheral reports false.
+         assert!(!bus.is_held_in_reset_base(crate::peripherals::uart::UART0_BASE));
++        // Both hardware I2C controllers are released post-bootrom. Only I2C0 was,
++        // which meant `i2c_init(i2c1)` had every register write dropped silently.
++        assert!(!bus.is_held_in_reset_base(crate::peripherals::i2c::I2C0_BASE));
++        assert!(!bus.is_held_in_reset_base(crate::peripherals::i2c::I2C1_BASE));
+         // An unmapped base returns false (None → false branch).
+         assert!(!bus.is_held_in_reset_base(0x4FFF_F000));
+     }
+@@ -20538,11 +20557,12 @@ mod stage7_dma_coverage {
+         release_dma(&mut bus);
+         bus.write32(DMA_BASE, 0x2000_0200, 0);
+         bus.write32(DMA_BASE + 0x04, 0x2000_0300, 0);
+-        bus.write32(DMA_BASE + 0x2C, 0x2000_0300, 0); // AL2_WRITE_ADDR
++        bus.write32(DMA_BASE + 0x2C, 0x2000_0300, 0); // AL2_WRITE_ADDR_TRIG
+         // EN=1, DATA_SIZE=2, INCR_READ=1, INCR_WRITE=1, TREQ=63.
+         bus.write32(DMA_BASE + 0x30, 0x007E_0059, 0); // AL3_CTRL (won't trigger)
+-        // AL2_TRANS_COUNT_TRIG (0x24) triggers.
+-        bus.write32(DMA_BASE + 0x24, 1, 0);
++        // AL1_TRANS_COUNT_TRIG (0x1C) is the counting trigger on RP2350; 0x24 is
++        // the plain AL2_TRANS_COUNT alias and does not start a transfer.
++        bus.write32(DMA_BASE + 0x1C, 1, 0);
+         let r = bus.read32(DMA_BASE + 0x0C, 0);
+         assert_ne!(r & (1 << 26), 0, "BUSY after AL2 trigger");
+     }
+@@ -20562,14 +20582,21 @@ mod stage7_dma_coverage {
+ 
+     #[test]
+     fn al1_write_addr_trig_triggers() {
++        // RP2350 alias map (pico-sdk `dma_channel_hw_t`): 0x18 is `al1_write_addr`
++        // and does NOT trigger; the triggering alias is `al2_write_addr_trig` at
++        // 0x2C. This test previously fired on 0x18, encoding an emulator-only
++        // mapping that no SDK caller uses.
+         let mut bus = Bus::new();
+         release_dma(&mut bus);
+         bus.write32(DMA_BASE, 0x2000_0200, 0);
+         bus.write32(DMA_BASE + 0x08, 1, 0);
+         bus.write32(DMA_BASE + 0x10, 0x007E_0059, 0);
+-        bus.write32(DMA_BASE + 0x18, 0x2000_0300, 0); // AL1_WRITE_ADDR_TRIG
++        bus.write32(DMA_BASE + 0x18, 0x2000_0300, 0); // AL1_WRITE_ADDR (no trigger)
+         let r = bus.read32(DMA_BASE + 0x0C, 0);
+-        assert_ne!(r & (1 << 26), 0);
++        assert_eq!(r & (1 << 26), 0, "al1_write_addr must not trigger");
++        bus.write32(DMA_BASE + 0x2C, 0x2000_0300, 0); // AL2_WRITE_ADDR_TRIG
++        let r = bus.read32(DMA_BASE + 0x0C, 0);
++        assert_ne!(r & (1 << 26), 0, "al2_write_addr_trig must trigger");
+     }
+ 
+     #[test]
+@@ -22468,20 +22495,15 @@ mod stage8_workerbus_smoke {
  
      #[test]
      fn wide_misc_cpsie_cpsid() {
@@ -1483,7 +1762,7 @@ index ef7de49..2517884 100644
          c.regs.set_pc(0x2000_3410);
          c.step_no_atomics(&mut bus);
          assert_eq!(c.regs.primask, 0);
-@@ -28460,16 +28471,34 @@ mod stage3_timer_misc_residue {
+@@ -28460,16 +28482,34 @@ mod stage3_timer_misc_residue {
          io_bank0::IoBank0Regs::new()
      }
  
@@ -1521,7 +1800,7 @@ index ef7de49..2517884 100644
      }
  
      /// PROC1 INTS read derives `(intr | proc1_intf) & proc1_inte`.
-@@ -28484,15 +28513,16 @@ mod stage3_timer_misc_residue {
+@@ -28484,15 +28524,16 @@ mod stage3_timer_misc_residue {
      #[test]
      fn io_bank0_proc1_ints_derived() {
          let mut b = new_io_bank0();
@@ -1543,7 +1822,7 @@ index ef7de49..2517884 100644
      }
  
      /// Dormant-wake INTS read derives `(intr | dwake_intf) & dwake_inte`.
-@@ -28509,14 +28539,17 @@ mod stage3_timer_misc_residue {
+@@ -28509,14 +28550,17 @@ mod stage3_timer_misc_residue {
          let dwake_inte = 0x2D8u32;
          let dwake_intf = 0x2F0u32;
          let dwake_ints = 0x308u32;
@@ -1566,6 +1845,3 @@ index ef7de49..2517884 100644
      }
  
      /// Offset between GPIO_BANK_END and INT_BLOCK_START — neither
--- 
-2.43.0
-

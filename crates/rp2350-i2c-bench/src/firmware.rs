@@ -30,16 +30,17 @@
 //! documents this and disables all four of its own firmware smoke tests with
 //! `#[ignore = "bootrom rcp_iequal cascade"]`.
 //!
-//! Net effect: **pico-sdk firmware cannot be exercised here at all.** The bench's
-//! own `I2cTransport` exists precisely so that bus and device testing does not
-//! depend on it. See `docs/pico-example-i2c.md`.
+//! The bench supplies a synthetic bootrom ([`crate::synthetic_rom`]) instead. It
+//! exposes the ROM lookup table and the handful of ROM functions pico-sdk startup
+//! calls, so firmware reaches `main` unchanged. See `docs/synthetic-bootrom.md`.
+//! The bench's own `I2cTransport` remains the fast path for bus and device
+//! testing without any toolchain.
 //!
 //! # What the firmware must do
 //!
-//! The emulator starts both cores from the bootrom reset vector, but this bench
-//! does **not** run the RP2350 bootrom (there is no bootrom image in the crate).
-//! Instead [`Board::load_firmware`] seeds the state that pico-sdk's
-//! `runtime_init` would have produced:
+//! The emulator starts both cores from the bootrom reset vector.
+//! [`Board::load_firmware`] does not run a bootrom at all: it seeds the state that
+//! pico-sdk's `runtime_init` would have produced:
 //!
 //! * clocks at `clk_sys = 150 MHz`, `clk_peri = clk_sys` (via `reset()`),
 //! * `RESETS` deasserted for all peripherals the runtime releases,
@@ -47,9 +48,10 @@
 //!
 //! So firmware should be linked to run from XIP (`0x1000_0000`) with a normal
 //! Cortex-M vector table, exactly as a `.uf2`/`.elf` for the Pico 2 would be.
-//! Firmware that *requires* the bootrom's ROM functions (for example
-//! `rom_flash_enter_cmd_xip` or the bootrom's USB bootloader handshake) will not
-//! work; everything else will.
+//! Firmware that calls ROM functions should be booted through the synthetic
+//! bootrom (`load_bootrom` → `load_flash` → `reset`) rather than
+//! [`Board::load_firmware`]; ROM behaviour the shim does not implement still will
+//! not work.
 //!
 //! # Getting a flat binary
 //!

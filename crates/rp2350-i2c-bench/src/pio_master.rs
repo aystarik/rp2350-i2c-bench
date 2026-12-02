@@ -28,12 +28,11 @@
 //! disabled, and `Emulator::update_gpio` reads those fields. [`I2cMaster`]
 //! enables its SM during construction.
 //!
-//! # Known emulator deviations
+//! # Emulator notes
 //!
-//! See `docs/emulator-notes.md`. The one that bites PIO I2C: this emulator
-//! implements `MOV PINDIRS` (MOV destination 3), which does not exist on
-//! silicon. Firmware using `OUT PINDIRS` — as pico-examples and this bench do —
-//! is unaffected.
+//! See `docs/emulator-notes.md`. `MOV PINDIRS` is an RP2350 instruction and is
+//! implemented; this master uses `OUT PINDIRS` / `SET PINDIRS` so the same
+//! program is also valid on RP2040.
 
 use rp2350_emu::Emulator;
 

@@ -1,0 +1,2 @@
+# Generated unified diffs contain trailing whitespace from upstream sources.
+third_party/*.patch whitespace=-blank-at-eol,-blank-at-eof

@@ -1,18 +1,18 @@
 # CMIS transceiver model
 
-The aggregator's 64 cages hold 100G/400G/800G parts that speak **CMIS**
-(*Common Management Interface Specification*), not SFF-8472. This document
-records what the model implements and why CMIS is meaningfully harder than SFP.
+The aggregator's 64 cages hold 100G/400G/800G parts that speak **CMIS** (*Common
+Management Interface Specification*), not SFF-8472. This document records what
+the model implements and how CMIS differs from SFP.
 
-Byte layouts below follow CMIS 5.x as published in the public register maps
+Byte layouts follow CMIS 5.x as published in the public register maps
 ([lower page][lp], [upper pages][up], [lane pages][lane]), with 4.x differences
 noted where they matter. Page references are to the spec PDF in this directory
-(rev 1.3), which caches six pages per port.
+(rev 1.5), which caches six pages per port.
 
-## Why CMIS is not "SFP with more registers"
+## CMIS versus SFF-8472
 
-SFF-8472 is a flat 256-byte page, plus a diagnostics page at A2h. CMIS is a
-**paged, banked memory with a state machine and a data-path protocol**:
+SFF-8472 is a flat 256-byte page plus a diagnostics page at A2h. CMIS is a
+paged, banked memory with a state machine and a data-path protocol:
 
 | | SFF-8472 (SFP) | CMIS (QSFP-DD / OSFP) |
 |---|---|---|
@@ -23,9 +23,8 @@ SFF-8472 is a flat 256-byte page, plus a diagnostics page at A2h. CMIS is a
 | Data path | none | stage → `ApplyDPInit` → poll `ConfigStatus` → `DPActivated` |
 | Checksums | 2, in A0h | one per page, at different offsets |
 
-A model that ignored paging would let an off-by-128 or wrong-page bug pass,
-which is exactly the class of bug that ships. So the model implements paging,
-banking, and the power/data-path state machines.
+The model implements paging, banking, and the power/data-path state machines so
+off-by-128 and wrong-page bugs are observable.
 
 ## What is implemented
 
@@ -62,25 +61,23 @@ banking, and the power/data-path state machines.
 ### State machines
 
 **Module power** — starts in `ModuleLowPwr` (byte 26 bit 4 set). Clearing it
-moves the module to `ModuleReady`. A fault latches `ModuleFault` regardless.
+moves the module to `ModuleReady`. A fault latches `ModuleFault`.
 
 **Data path** — `stage_lane()` writes the staged control set and sets the apply
-bit; `apply_dp_init()` validates that every *staged* lane names an advertised
+bit; `apply_dp_init()` validates that every staged lane names an advertised
 application descriptor, then moves those lanes to `DPActivated` and reports
-`ConfigStatus`. Unstaged lanes are left alone rather than being treated as a bad
-request.
+`ConfigStatus`. Unstaged lanes are left alone.
 
 ## Deliberate limitations
 
 * **VDM (`20h`–`2Fh`), CDB (`9Fh`–`AFh`), tunable pages (`04h`, `12h`)** return
-  zeros. Reading them does not error, so a test must assert on the values it
-  expects rather than on the read succeeding.
-* **No clock stretching.** `Cmis::stretch_cycles()` returns 0, so a CMIS module
-  in this bench never holds SCL. See "The stretching gap" below for exactly what
-  that does and does not leave untested.
-* **Power transitions are instantaneous.** Real modules take hundreds of
-  milliseconds; firmware that polls still works, but a test cannot assert on
-  intermediate states.
+  zeros. Reading them does not error, so a test must assert on expected values,
+  not on the read succeeding.
+* **No clock stretching from the CMIS model.** `Cmis::stretch_cycles()` returns
+  0. Stretching is modelled separately with `StretchProbe` or
+  `arm_data_path_stretch`.
+* **Power transitions are instantaneous.** A test cannot observe intermediate
+  states.
 * **Signal integrity fields** beyond CDR enable are not modelled.
 * **Writes to identity/advertising are accepted** when `write_protected` is
   false, so tests can corrupt a page deliberately. Real hardware requires the
@@ -106,29 +103,25 @@ assert_eq!(id, 0x18); // QSFP-DD
 cmis_power_up(&mut board, 0, 0, MUX_ADDRESS, 0, 16);
 ```
 
-Note the ordering trap: CMIS page selection is a write to lower byte 127, and the
-byte pointer auto-increments within a transaction. Page and bank therefore need
-*two separate* writes — `[127, page, 126, bank]` in one burst writes the bank
-selector to offset 129 and silently does nothing. `transport::read_cmis` gets
-this right; hand-rolled sequences often do not.
+Page selection is a write to lower byte 127, and the byte pointer auto-increments
+within a transaction. Page and bank therefore need two separate writes:
+`[127, page, 126, bank]` in one burst writes the bank selector to offset 129 and
+does nothing useful. `transport::read_cmis` implements the correct sequence.
 
 ## Clock stretching
 
-CMIS modules stretch the clock in two distinct ways, and the model now covers
-both.
+CMIS modules stretch the clock in two ways, both modelled.
 
 ### ACK-time stretch
 
-The target holds SCL low after acknowledging a byte. This is the classic shape:
-`<ACK> <hold> <next byte>`, with a byte in flight. Model it with
-`interaction::StretchProbe`, which sets `stretch_cycles()`.
+The target holds SCL low after acknowledging a byte: `<ACK> <hold> <next byte>`.
+Model it with `interaction::StretchProbe`, which sets `stretch_cycles()`.
 
 ### Between-transaction stretch
 
-This is the one that matters for 400G/800G parts and the one a probe cannot
-reproduce. During data-path reconfiguration a DSP pulls SCL low **between
-transactions**, with no byte in flight, and will not answer until it is done.
-There is no ACK to hang the hold on, so it needs its own hook:
+During data-path reconfiguration a DSP pulls SCL low between transactions, with
+no byte in flight, and does not answer until it is done. There is no ACK to hang
+the hold on, so it has its own hook:
 
 ```rust
 // In I2cTarget:
@@ -136,8 +129,7 @@ fn stretch_after_transaction(&mut self) -> u32 { 0 }
 ```
 
 `TargetDecoder` asks the device that was just addressed for this value when it
-sees a STOP, then holds SCL low for that many cycles before anything else may
-proceed. Arming it on a real module:
+sees a STOP, then holds SCL low for that many cycles. Arming it:
 
 ```rust
 let mut board = standard_board();
@@ -146,14 +138,12 @@ board.cmis_mut(0, 0).unwrap().arm_data_path_stretch(2000, 3);
 ```
 
 `I2cTransport` waits the hold out at every transaction boundary, so the next
-operation starts from a released bus. If a module holds past the transport's
-timeout the outcome is `I2cOutcome::Timeout`, not a hang — which is how firmware
-distinguishes "still reconfiguring" from "bus fault".
+operation starts from a released bus. A hold longer than the transport timeout
+produces `I2cOutcome::Timeout`, not a hang.
 
 ### Measuring it
 
-`Bus::targets_stretch()` reports the decoder's cumulative counters and survives
-across transports:
+`Bus::targets_stretch()` reports cumulative counters:
 
 ```rust
 pub struct StretchStats {
@@ -165,13 +155,13 @@ pub struct StretchStats {
 }
 ```
 
-Verified by measurement rather than assertion: arming a 2000-cycle hold for 3
-transactions adds 3630 simulated cycles to a single CMIS read, and the decoder
-records `transaction_holds = 2, max_transaction_cycles = 2000`.
+Arming a 2000-cycle hold for 3 transactions adds 3630 simulated cycles to a
+single CMIS read, and the decoder records `transaction_holds = 2,
+max_transaction_cycles = 2000`.
 
 ### Absorption rule
 
-A hold is only *visible* to the transport if it outlasts the nominal high phase,
+A hold is visible to the transport only if it outlasts the nominal high phase,
 `half_bit = 150 MHz / bus_hz / 2`:
 
 | Bus rate | `half_bit` | Holds below this are absorbed |
@@ -179,26 +169,23 @@ A hold is only *visible* to the transport if it outlasts the nominal high phase,
 | 400 kHz (SFP buses) | 187 cycles | < 1.25 µs |
 | 1 MHz (OOB buses) | 75 cycles | < 0.5 µs |
 
-Real DSP holds are milliseconds, so at either rate a genuine stretch is plainly
-visible. The rule only matters for sub-microsecond holds, which no real module
-produces.
+Real DSP holds are milliseconds, so a genuine stretch is plainly visible. The
+rule matters only for sub-microsecond holds.
 
-### Still not modelled
+### Not modelled
 
-* **Stretch during a read phase.** A module may hold SCL mid-byte while it
-  fetches data. Only the boundary cases (after ACK, after STOP) are covered.
+* **Stretch during a read phase.** Only the boundary cases (after ACK, after
+  STOP) are covered.
 * **Stretch while deselected.** `ChannelGate` forwards the hook only when its
-  channel is selected, so a module behind an unselected mux cannot hold the bus —
-  correct electrically, but it means you cannot model a mux-channel module
-  back-pressuring the upstream bus.
-* **No stretch from the mux or the PCA9698.** Neither part does in reality.
+  channel is selected, so a module behind an unselected mux cannot hold the bus.
+* **Stretch from the mux or the PCA9698.** Neither part does this in reality.
 
 ## Mixed fleets
 
-`Transceiver` is an enum over `Cmis` and `Sff8472` (both boxed, because CMIS is
-much larger). The standard board populates one cage in seven with a QSFP28 that
-speaks CMIS, so `read_cmis_lower(.., 0)` returns `1Eh` on those ports and `18h`
-elsewhere. A host that assumes one form factor fails here, which is the point.
+`Transceiver` is an enum over `Cmis` and `Sff8472` (both boxed). The standard
+board populates one cage in seven with a QSFP28 that speaks CMIS, so
+`read_cmis_lower(.., 0)` returns `1Eh` on those ports and `18h` elsewhere. A host
+that assumes one form factor fails on those ports.
 
 [mod]: ../crates/rp2350-i2c-bench/src/cmis.rs
 [lp]: https://codingbox.online/docs/optics/specifications/cmis-lower-page-map

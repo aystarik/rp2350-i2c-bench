@@ -1,8 +1,8 @@
-//! End-to-end boot of real pico-sdk firmware on the vendored, patched emulator.
+//! End-to-end boot of real pico-sdk firmware on the patched emulator fork.
 //!
 //! These tests pin how far firmware gets and which primitives it depends on, so
 //! both progress and regressions are visible. See `docs/synthetic-bootrom.md`
-//! and `docs/vendored-rp2350-emu-patches.md`.
+//! and `docs/rp2350-emu-fork.md`.
 
 use std::path::Path;
 
@@ -149,11 +149,11 @@ fn rom_func_lookup_serves_the_code_pico_sdk_asks_for() {
 }
 
 #[test]
-fn vendored_emulator_models_real_bootram() {
+fn forked_emulator_models_real_bootram() {
     assert_eq!(BOOTRAM_BASE, 0x400e_0000, "pico-sdk addressmap.h");
     assert!(
         emulator_handles_bootram(),
-        "the vendored rp2350-emu must map 0x400E_0000"
+        "the rp2350-emu fork must map 0x400E_0000"
     );
     let mut emu = rp2350_emu::Emulator::new(rp2350_emu::Config::default());
     emu.mmio_write32(BOOTRAM_BASE + 0x10, 0xCAFE_F00D);
@@ -425,10 +425,10 @@ struct BusStats {
 ///
 /// This is the headline result: pico-examples' PIO I²C master, unmodified apart
 /// from its pin map, drives SCL on bus 0. It only works because `GPIOn_CTRL`'s
-/// `OEOVER` is honoured — see `docs/vendored-rp2350-emu-patches.md` patch 4.
+/// `OEOVER` is honoured — see `docs/rp2350-emu-fork.md`.
 /// The scan clocks and moves data: this is a real 128-address I2C scan.
 ///
-/// Requires the OSR left-justification fix (patch 9). Before it, the OUT
+/// Requires the OSR left-justification fix. Before it, the OUT
 /// shifter read zeros for every word, so the PIO sent address 0x00 forever and
 /// SDA never toggled.
 #[test]
@@ -821,7 +821,7 @@ fn gpio_edge_raises_the_bank_interrupt() {
 
 /// OOB presence must be published in shared SRAM as a bitmap, not printed.
 ///
-/// Spec rev 1.3 §6: presence is a `uint64_t mod_prs_bitmap` in the status
+/// Spec rev 1.5 §4: presence is a `uint64_t mod_prs_bitmap` in the status
 /// snapshot the host reads over USB, and §2 rule 3 has the engine core skip I2C
 /// polling on any port whose bit is 0. UART text is not part of that contract --
 /// an earlier version printed one line per change and nothing could consume it.
@@ -907,7 +907,7 @@ fn oob_presence_is_published_as_a_shared_bitmap() {
 
 /// Inserting a module must pull its six CMIS pages into the shadow cache.
 ///
-/// Spec rev 1.3 §5: a double-buffered ~98 KB cache holds six key pages for all 64
+/// Spec rev 1.5 §6: a double-buffered ~98 KB cache holds six key pages for all 64
 /// ports (6 x 128 B x 64 per buffer), and "atomic pingpong swap eliminates mutex
 /// stalls" — the writer fills the inactive buffer and swaps one index.
 ///

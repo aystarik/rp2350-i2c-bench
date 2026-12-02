@@ -5,25 +5,14 @@
 //! The bench's own reference master is convenient but it is *our* code. This
 //! test loads real Raspberry Pi example firmware — `pio_i2c_bus_scan`, built
 //! straight from pico-examples with no patches — and runs it against the bench's
-//! bus and device models. It exists to find the places where the bench and the
-//! emulator disagree with the hardware the example was written for.
+//! bus and device models.
 //!
-//! # Status: the example cannot pass on `rp2350-emu` 0.2.6
-//!
-//! Two emulator gaps block it. Both are documented in
-//! `docs/pico-example-i2c.md` and both are verified below rather than assumed:
-//!
-//! 1. **`GPIO_OVERRIDE_INVERT` is not implemented.** `i2c_program_init` inverts
-//!    the pin output-enable so that "OE asserted" means *pin released*
-//!    (open-drain). `io_bank0` stores `GPIOn_CTRL` as a plain word and never acts
-//!    on `OEOVER`. The program therefore drives the bus backwards.
-//! 2. **`FDEBUG.TXSTALL` is never set.** `pio_i2c_wait_idle` polls it and would
-//!    spin forever.
-//!
-//! So this test asserts the *harness* works — the firmware loads, starts, and
-//! reaches PIO — and that the failure mode is the documented one. When the
-//! emulator gains those features, the assertions at the bottom flip and the test
-//! becomes a real end-to-end check.
+//! The unmodified example uses GPIO 2/3 on PIO0, so it does not touch bench bus
+//! 0. `tests/synthetic_boot.rs` runs the bench-matched build (GPIO 4/5, PIO1)
+//! end to end. This file covers the harness side: the image loads and starts,
+//! the genuine mask ROM is loadable but stalls in its RCP self-check, `reset()`
+//! takes its vectors from the ROM rather than flash, and the emulator's PIO
+//! override and stall reporting behave as pico-sdk expects.
 //!
 //! # Building the firmware
 //!
@@ -39,7 +28,9 @@
 use std::path::Path;
 
 use rp2350_i2c_bench::board::{standard_board, Board};
+use rp2350_i2c_bench::bus::Drive;
 use rp2350_i2c_bench::firmware::XIP_BASE;
+use rp2350_i2c_bench::pad::chip_drive;
 
 /// Where the build puts the flat image, relative to the workspace root.
 const FIRMWARE_REL: &str = "third_party/build-i2c/i2c/pio_i2c_bus_scan.bin";
@@ -255,112 +246,88 @@ fn firmware_cannot_reach_pio_without_a_bootrom() {
 
     eprintln!(
         "confirmed: pc=0x{:08x} halted in ROM region; PIO never programmed. \
-         Load a genuine bootrom (Emulator::load_bootrom + reset) to get further. \
-         See docs/pico-example-i2c.md.",
+         Load the synthetic bootrom to get further. See docs/synthetic-bootrom.md.",
         st.core0_pc
     );
 }
 
-/// `GPIO_OVERRIDE_INVERT` is recorded but never applied — emulator limitation.
+/// `GPIOn_CTRL.OEOVER` turns PIO's push-pull drive into open-drain.
 ///
-/// Asserted directly against the emulator rather than through the firmware,
-/// because the firmware cannot reach `i2c_program_init` without a bootrom. The
-/// claim worth pinning is the emulator's: `GPIOn_CTRL` stores `OEOVER` but the
-/// pad merge ignores it (`io_bank0.rs`: "No active pin routing").
+/// `i2c_program_init` sets `GPIO_OVERRIDE_INVERT` on SDA/SCL: raw OE=1 releases
+/// the line and OE=0 pulls it low. The emulator applies the override in
+/// `chip_drive`, which is what lets pico-examples' master drive a bench bus.
 #[test]
-fn emulator_records_but_does_not_apply_oe_inversion() {
+fn oeover_inversion_is_applied_to_the_pad() {
     let mut board = standard_board();
-    // GPIOn_CTRL = 0x4002_8000 + n*8 + 4; OEOVER is bits 14:12.
-    let ctrl = |pin: u32| 0x4002_8000 + pin * 8 + 4;
+    let pin = PIN_SDA;
+    // GPIOn_CTRL = 0x4002_8000 + n*8 + 4; FUNCSEL=PIO0 (6), OEOVER=invert.
+    let ctrl = 0x4002_8000 + pin as u32 * 8 + 4;
 
-    for pin in [PIN_SDA as u32, PIN_SCL as u32] {
-        board.emu.mmio_write32(ctrl(pin), 1 << 12); // OEOVER = invert
-        let back = board.emu.mmio_read32(ctrl(pin));
-        assert_eq!(
-            (back >> 12) & 0x7,
-            1,
-            "gpio pin {pin}: OEOVER must be stored, got CTRL=0x{back:08x}"
-        );
-    }
+    board.emu.mmio_write32(ctrl, 6 | (1 << 14));
+    board.emu.bus.pio[0].set_sm_enabled(0, true);
 
-    // ...but the drive the emulator presents is unchanged by it: writing
-    // OEOVER does not alter what SIO/PIO are driving. Demonstrate that the
-    // inversion has no observable effect on the pad.
-    board.emu.bus.pio[0].pad_oe = 1 << PIN_SDA;
-    board.emu.bus.pio[0].pad_out = 1 << PIN_SDA;
-    let low_driving = rp2350_i2c_bench::pad::chip_drive(&board.emu.bus, PIN_SDA);
-    board.emu.mmio_write32(ctrl(PIN_SDA as u32), 1 << 12);
-    let still_low_driving = rp2350_i2c_bench::pad::chip_drive(&board.emu.bus, PIN_SDA);
-    assert_eq!(
-        low_driving, still_low_driving,
-        "OEOVER=invert must have no effect on the resolved drive; if this ever \
-         fails, the emulator grew IO-mux support and the pio/i2c example may \
-         become runnable"
-    );
-    eprintln!(
-        "confirmed: OEOVER is stored but not applied. The pio/i2c example's \
-         open-drain inversion cannot work until io_bank0 routes OEOVER to the pad."
-    );
+    // Raw OE=1 with OUT high: the inverted OE releases the line.
+    board.emu.bus.pio[0].pad_oe = 1 << pin;
+    board.emu.bus.pio[0].pad_out = 1 << pin;
+    assert_eq!(chip_drive(&board.emu.bus, pin), Drive::Release);
+
+    // Raw OE=0 with OUT low: the inverted OE drives the line low.
+    board.emu.bus.pio[0].pad_oe = 0;
+    board.emu.bus.pio[0].pad_out = 0;
+    assert_eq!(chip_drive(&board.emu.bus, pin), Drive::Low);
 }
 
-/// `FDEBUG.TXSTALL` stays zero, so `pio_i2c_wait_idle` cannot terminate —
-/// emulator limitation 2. Asserted directly, since firmware never reaches it.
+/// `FDEBUG.TXSTALL` tracks a blocking `PULL` with an empty TX FIFO.
+///
+/// `pio_i2c_wait_idle` clears the SM's bit and then polls until hardware sets it
+/// again. The status is derived from the live stall state, so a W1C write cannot
+/// suppress a stall that is still happening.
 #[test]
-fn emulator_never_sets_fdebug_txstall() {
+fn fdebug_reports_a_blocking_pull_stall() {
     let mut board = standard_board();
-    // Run a while with PIO active; nothing should ever set a TXSTALL bit.
-    board.run(200_000);
+    board.emu.bus.pio[0].set_sm_enabled(0, true);
 
-    // The firmware clears TXSTALL before each wait (write 1 to clear).
+    // SM0_INSTR = 0x80A0: `pull block` with an empty TX FIFO.
+    board.emu.mmio_write32(PIO0_BASE + 0x0D8, 0x80A0);
+    board.run(2);
+
     let fd = board.emu.mmio_read32(PIO0_BASE + PIO_FDEBUG);
-    assert_eq!(
-        fd & (0xF << 28),
+    assert_ne!(
+        fd & (1 << 24),
         0,
-        "TXSTALL bits [31:28] must never be set by hardware; firmware writes 1 to \
-         clear them and nothing ever re-asserts. FDEBUG=0x{fd:08x}"
+        "TXSTALL0 (bit 24) must be set while SM0 is stalled on PULL; FDEBUG=0x{fd:08x}"
+    );
+
+    // W1C of the same bit must not hide a live stall.
+    board.emu.mmio_write32(PIO0_BASE + PIO_FDEBUG, 1 << 24);
+    let fd = board.emu.mmio_read32(PIO0_BASE + PIO_FDEBUG);
+    assert_ne!(
+        fd & (1 << 24),
+        0,
+        "hardware status must survive W1C while the stall persists; FDEBUG=0x{fd:08x}"
     );
 }
 
-/// End-to-end: the example's bus scan cannot complete on this emulator.
+/// The unmodified example drives GPIO 2/3, not a bench bus.
 ///
-/// This asserts the *current* documented state so the suite stays honest instead
-/// of silently skipping. Flip the assertion when the emulator implements
-/// OEOVER and TXSTALL.
+/// Keeping that separation explicit stops a future rewrite from silently
+/// routing the example onto bus 0; that is what the bench-matched build in
+/// `tests/synthetic_boot.rs` is for.
 #[test]
-fn bus_scan_does_not_yet_work_end_to_end() {
+fn unmodified_example_stays_off_the_bench_buses() {
     let Some(mut board) = load_board() else { return };
 
-    // Long enough for a full 128-address scan at 100 kHz if the bus worked.
-    board.run(20_000_000);
+    board.run(2_000_000);
 
     let events = board.take_events(0);
     let starts = board.starts(0);
 
-    // The bench bus the example drives is bus 0's *bench* pins (4/5); the
-    // example uses GPIO 2/3, which no bench bus owns. So the honest assertion is
-    // that the example's traffic is not on a bench bus at all unless we rewire.
-    eprintln!(
-        "example drives GPIO {PIN_SDA}/{PIN_SCL}; bench bus 0 is on GPIO {}/{}. \
-         starts on bus 0 = {starts}, events = {}",
+    assert_eq!(
+        (starts, events.len()),
+        (0, 0),
+        "the example uses GPIO {PIN_SDA}/{PIN_SCL}; bench bus 0 is on GPIO {}/{}",
         rp2350_i2c_bench::board::Board::pins_for(0).sda,
         rp2350_i2c_bench::board::Board::pins_for(0).scl,
-        events.len()
-    );
-
-    assert!(
-        !events.is_empty() || starts == 0,
-        "sanity: event accounting"
-    );
-
-    // Assert the documented blocker: with OEOVER unapplied and TXSTALL dead, the
-    // scan produces no successful transactions.
-    let acks = events
-        .iter()
-        .filter(|e| matches!(e, rp2350_i2c_bench::device::BusEvent::Address { acked: true, .. }))
-        .count();
-    assert_eq!(
-        acks, 0,
-        "no address may be ACKed until OEOVER and TXSTALL are modelled; got {acks}"
     );
 }
 

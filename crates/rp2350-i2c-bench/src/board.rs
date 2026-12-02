@@ -1,5 +1,5 @@
-//! The board-level fixture, matching `docs/rp2350_64port_transceiver_aggregator_spec-v4.pdf`
-//! rev 1.3.
+//! The board-level fixture, matching `docs/rp2350_64port_transceiver_aggregator_spec-v6.pdf`
+//! rev 1.5.
 //!
 //! # Topology
 //!
@@ -20,17 +20,16 @@
 //!   I2C1 (HW) ── 4x PCA9698 @0x20..0x23 ── OOB for ports 32..63
 //! ```
 //!
-//! # Why the OOB buses are modelled differently
+//! # How the OOB buses are modelled
 //!
 //! The spec puts the 8 PCA9698 expanders on the **hardware** I2C0/I2C1
 //! controllers at 1 MHz, not on PIO. `rp2350-emu` 0.2.6 implements those
-//! controllers as register-level stubs: `I2cRegs::tick` only re-routes IRQs and
-//! never drives a pin. So the hardware-I2C buses cannot be exercised
-//! firmware-side in this emulator at all.
-//!
-//! The bench therefore drives OOB buses with a PIO state machine (bus 8 and 9) so
-//! the expander models and the OOB bank semantics are still testable, and
-//! documents the substitution. See `docs/emulator-notes.md` §11.
+//! controllers without pad drive: `I2cRegs::tick` only re-routes IRQs, so no pin
+//! toggles. The bench attaches an `I2cResponder` to each controller so
+//! register-level firmware traffic still reaches the expander models, and also
+//! installs a PIO master on buses 8 and 9 so the harness can drive those buses
+//! directly. The pads do not move either way; the electrical path needs QEMU or
+//! silicon. See `docs/emulator-notes.md` §9.
 //!
 //! # Why each bus needs its own pad view
 //!
@@ -87,8 +86,8 @@ pub struct Bus {
     /// Index of the DUT master on this bus, if any.
     pub master: Option<usize>,
     /// True when the real hardware would drive this bus from I2C0/I2C1 rather
-    /// than PIO. The emulator stubs those controllers, so the bench drives them
-    /// with a PIO stand-in and flags the substitution.
+    /// than PIO. The emulator does not move pads from those controllers, so the
+    /// bench also installs a PIO master for host-side access.
     pub hardware_i2c: bool,
 }
 
@@ -166,7 +165,7 @@ impl Board {
     pub const OOB_INT1_PIN: u8 = 25;
 
     /// Build an emulator preloaded with `sfp_buses` PIO SFP buses and `oob_buses`
-    /// hardware-I2C stand-in buses.
+    /// hardware-I2C buses.
     ///
     /// The standard board is 8 SFP buses and 2 OOB buses.
     pub fn new(sfp_buses: usize, oob_buses: usize) -> Self {
@@ -223,7 +222,7 @@ impl Board {
     ///
     /// PIO I2C buses use 2 pins each starting at GPIO 4. The spec requires each
     /// PIO block's pins to sit inside one 32-pin window; with 8 buses over
-    /// GPIO 4..19 plus the OOB stand-ins at 20..23, everything is comfortably
+    /// GPIO 4..19 plus the OOB pins at 20..23, everything is comfortably
     /// inside GPIO 0..31.
     pub fn pins_for(index: usize) -> BusWiring {
         let sda = Self::PIN_BASE + (index as u8) * 2;
@@ -300,16 +299,17 @@ impl Board {
             targets,
             pads,
             master: None,
-            // Stand-in: the real OOB buses are driven by I2C0/I2C1, which the
-            // emulator models as register stubs only.
+            // The real OOB buses are driven by I2C0/I2C1. The emulator does not
+            // move pads from those controllers, so host-side tests use the PIO
+            // master installed by `standard_board`.
             hardware_i2c: true,
         });
     }
 
     /// Create a DUT master on bus `bus_index` using PIO state machine `pio`.
     ///
-    /// Used for both the 8 real PIO buses and, as a documented stand-in, the 2
-    /// OOB buses whose real driver is the stubbed hardware I2C controller.
+    /// Used for the 8 PIO buses and for host-side access to the 2 OOB buses,
+    /// whose real driver is the hardware I2C controller.
     pub fn add_master(&mut self, bus_index: usize, pio: PioSm, bus_hz: u32) -> usize {
         let wiring = self.buses[bus_index].wiring;
         let clkdiv = (150_000_000u32 / bus_hz.max(1)).max(1) as u16;
@@ -570,7 +570,7 @@ impl Board {
 
 /// Which PIO block each function occupies, per the spec.
 ///
-/// The spec's allocation (rev 1.3 §3) is deliberate and must not be changed by
+/// The spec's allocation (rev 1.5 §3) is deliberate and must not be changed by
 /// firmware: PIO0 is the JTAG master, PIO1 drives buses 0-3 (ports 0-31) and PIO2
 /// drives buses 4-7 (ports 32-63). Splitting I²C across PIO1 and PIO2 keeps each
 /// block's pins inside a single 32-pin GPIOBASE window.
@@ -610,11 +610,6 @@ pub fn spare_state_machines() -> Vec<PioSm> {
     Vec::new()
 }
 
-/// The board as designed: 8 SFP buses with 8 masters (4 each on PIO0 and PIO1),
-/// plus 2 OOB buses whose 2 masters live on PIO2.
-///
-/// That is 10 masters over 10 buses and 10 of the 12 available state machines,
-/// leaving two SMs spare on PIO2.
 /// The same board minus the eight benchmark PIO masters.
 ///
 /// `standard_board` installs its own `I2cMaster` on PIO1/PIO2 state machines 0-3 so
@@ -637,10 +632,10 @@ pub fn standard_board() -> Board {
     for bus in 0..8 {
         board.add_master(bus, pio_for_i2c_bus(bus), 400_000);
     }
-    // Buses 8 and 9 are the OOB stand-ins. The real hardware drives them from
-    // I2C0/I2C1 at 1 MHz; the emulator stubs those controllers, so they borrow
-    // two PIO state machines instead. This is the only place the fixture departs
-    // from the spec's peripheral allocation.
+    // Buses 8 and 9 are the OOB buses. The real hardware drives them from
+    // I2C0/I2C1 at 1 MHz; the emulator controllers do not move pads, so the
+    // fixture adds a PIO master for host-side access. Firmware traffic is
+    // bridged through the I2cResponder installed by `Board::new`.
     for bus in 8..10 {
         board.add_master(bus, PioSm::new(PIO_BLOCK_I2C_HI, 0), 1_000_000);
     }
@@ -832,7 +827,7 @@ impl Board {
 
     /// Cage index within its owning expander.
     ///
-    /// Spec rev 1.3 §4: each PCA9698 is assigned 1-to-1 with an 8-port group, so
+    /// Spec rev 1.5 §4: each PCA9698 is assigned 1-to-1 with an 8-port group, so
     /// an expander covers eight cages and the index is just the mux channel. The
     /// previous version folded the bus in (`(bus % 4) * 8 + channel`), which
     /// pushed indices to 24..31 — onto banks 2-4, which are outputs.

@@ -634,7 +634,7 @@ impl I2cTarget for Sfp {
 // ---------------------------------------------------------------------------
 
 /// How the spec assigns PCA9698 banks to transceiver out-of-band signals
-/// (spec rev 1.3 §4).
+/// (spec rev 1.5 §4).
 ///
 /// Signals are grouped by *type* across each bank rather than 5 pins per port, so
 /// a single byte read maps directly onto an 8-port slice of the 64-bit host
@@ -749,7 +749,7 @@ pub struct Pca9698 {
 
 impl Pca9698 {
     pub fn new(addr: u8) -> Self {
-        // Reset values per spec rev 1.3 §4: ModPrsL and IntL are inputs,
+        // Reset values per spec rev 1.5 §4: ModPrsL and IntL are inputs,
         // ResetL/LPMode/ModSelL are outputs with the latches set so all 64 cages
         // come up in low-power reset. This is what prevents a 64 x 15 W inrush.
         let mut config = [0u8; 5];
@@ -810,7 +810,7 @@ impl Pca9698 {
     /// Each expander owns exactly one 8-port group, so `cage` is a local index
     /// 0..7 and every cage lives on **bank 0** (`ModPrsL`).
     ///
-    /// Spec rev 1.3 §4: signals are grouped by type across one 8-bit bank so a
+    /// Spec rev 1.5 §4: signals are grouped by type across one 8-bit bank so a
     /// single-byte read maps to a host bitmap with no bit shuffling. Bank 1 is
     /// `IntL`, banks 2-4 are outputs (`ResetL`, `LPMode`, `ModSelL`), so only bank
     /// 0 carries presence.
@@ -1153,7 +1153,7 @@ mod tests {
 
     #[test]
     fn pca9698_boots_with_all_cages_in_low_power_reset() {
-        // Spec rev 1.3 §4: ResetL low and LPMode high at power-on, so 64 cages
+        // Spec rev 1.5 §4: ResetL low and LPMode high at power-on, so 64 cages
         // cannot draw 960 W of inrush before the host thermal daemon runs.
         let e = Pca9698::at_default();
         assert_eq!(e.reset_latch(), 0x00, "ResetL asserted (cages in reset)");

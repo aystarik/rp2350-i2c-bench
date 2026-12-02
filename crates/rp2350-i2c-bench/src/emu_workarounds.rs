@@ -141,8 +141,8 @@ pub fn upstream_bootram_window() -> (u32, u32) {
 
 /// Whether the emulator's BOOTRAM window overlaps the real one.
 ///
-/// The vendored `rp2350-emu` answers this by construction: it maps
-/// `0x400E_0000..0x400E_1000` (see `third_party/vendor/PATCHES.md`). This helper
+/// The patched `rp2350-emu` answers this by construction: it maps
+/// `0x400E_0000..0x400E_1000` (see `docs/rp2350-emu-fork.md`). This helper
 /// exists so the test suite can assert the patch is actually in effect rather
 /// than silently falling back to the host-side shadow.
 pub fn emulator_handles_bootram() -> bool {
@@ -169,10 +169,10 @@ mod tests {
     }
 
     #[test]
-    fn the_vendored_emulator_handles_real_bootram() {
+    fn the_fork_handles_real_bootram() {
         assert!(
             emulator_handles_bootram(),
-            "the vendored rp2350-emu must map 0x400E_0000 -- see third_party/vendor/PATCHES.md"
+            "the rp2350-emu fork must map 0x400E_0000 -- see docs/rp2350-emu-fork.md"
         );
     }
 
